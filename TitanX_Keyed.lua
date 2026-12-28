@@ -1,12 +1,16 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
 local REQUIRED_KEY = "TitanX2025x2026"
 local SESSION_CLAIMED_KEYS: { [string]: number } = {}
+local SETTINGS_ATTR = "TitanXSavedConfig_" .. tostring(player.UserId)
+local settingsRemote = ReplicatedStorage:FindFirstChild("TitanXSettings")
 
 local DEFAULT_WALKSPEED = 16
 local MIN_WALKSPEED = 1
@@ -16,10 +20,19 @@ local WALKSPEED_STEP = 2
 local MIN_SMOOTH = 1
 local MAX_SMOOTH = 200
 local SMOOTH_STEP = 5
+
+local MIN_LIMB_SIZE = 1
+local MAX_LIMB_SIZE = 20.5
+local MIN_LIMB_TRANSPARENCY = 0.5
+local MAX_LIMB_TRANSPARENCY = 1.0
+local LIMB_APPLY_INTERVAL = 0.25
+
 local MAX_RAY_DISTANCE = 500
 local TRACER_COLOR = Color3.fromRGB(60, 220, 110)
 
-local EXPANDED_SIZE = UDim2.fromOffset(264, 480)
+local LIMB_TARGETS = { "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso" }
+
+local EXPANDED_SIZE = UDim2.fromOffset(264, 736)
 local MINIMIZED_SIZE = UDim2.fromOffset(264, 46)
 local KEY_BOX_SIZE = UDim2.fromOffset(276, 174)
 local INITIAL_POS = UDim2.fromOffset(20, 80)
@@ -31,6 +44,7 @@ local THEME = {
 	ControlBg = Color3.fromRGB(26, 30, 38),
 	ToggleOff = Color3.fromRGB(33, 37, 47),
 	ToggleOn = Color3.fromRGB(28, 118, 178),
+	SaveBg = Color3.fromRGB(32, 128, 86),
 	StepBtnBg = Color3.fromRGB(44, 50, 64),
 	AccentCyan = Color3.fromRGB(0, 205, 255),
 	TextPrimary = Color3.fromRGB(244, 247, 252),
@@ -45,6 +59,35 @@ type HiddenPartState = {
 	LocalTransparencyModifier: number,
 }
 
+type SavedLimbState = {
+	Size: Vector3,
+	Transparency: number,
+	CanCollide: boolean,
+	CanTouch: boolean,
+}
+
+type SavedConfigSnapshot = {
+	TracersEnabled: boolean,
+	FovCircleEnabled: boolean,
+	SmoothFollowEnabled: boolean,
+	VelocityLeadEnabled: boolean,
+	NoclipEnabled: boolean,
+	AltDeleteEnabled: boolean,
+	LimbModEnabled: boolean,
+	LimbTarget: string,
+	LimbSize: number,
+	LimbTransparency: number,
+	LimbCanTouch: boolean,
+	LimbCanCollide: boolean,
+	ProjectileSpeed: number,
+	WalkSpeed: number,
+	Minimized: boolean,
+	RadiusPixels: number,
+	SmoothSpeed: number,
+	PanelX: number?,
+	PanelY: number?,
+}
+
 local config = {
 	TracersEnabled = true,
 	FovCircleEnabled = true,
@@ -52,16 +95,31 @@ local config = {
 	VelocityLeadEnabled = true,
 	NoclipEnabled = false,
 	AltDeleteEnabled = true,
+	LimbModEnabled = false,
+	LimbTarget = "Head",
+	LimbSize = 4.0,
+	LimbTransparency = 0.75,
+	LimbCanTouch = false,
+	LimbCanCollide = false,
 	ProjectileSpeed = 400,
 	WalkSpeed = DEFAULT_WALKSPEED,
 	Minimized = false,
 	RadiusPixels = 140,
 	SmoothSpeed = 10,
+	PanelX = INITIAL_POS.X.Offset,
+	PanelY = INITIAL_POS.Y.Offset,
 }
+
+local savedSettingsPreset: SavedConfigSnapshot? = nil
+local toggleSyncCallbacks: { () -> () } = {}
+local limbSyncCallbacks: { () -> () } = {}
 
 local isUnloaded = false
 local isUnlocked = false
 local isUpdatingSpeed = false
+local activeSlider: (() -> ())? = nil
+local lastLimbApplyClock = 0
+
 local connections: { RBXScriptConnection } = {}
 local speedLockConnections: { RBXScriptConnection } = {}
 local tracerLines: { [Player]: Frame } = {}
@@ -69,6 +127,7 @@ local bodyElements: { GuiObject } = {}
 local noclipParts: { BasePart } = {}
 local savedCollideStates: { [BasePart]: boolean } = {}
 local hiddenParts: { [BasePart]: HiddenPartState } = {}
+local modifiedLimbs: { [BasePart]: SavedLimbState } = {}
 
 local function trackConnection(conn: RBXScriptConnection)
 	table.insert(connections, conn)
@@ -196,6 +255,109 @@ local function restoreHiddenParts()
 	end
 end
 
+local function resolveTargetPart(character: Model?): BasePart?
+	if not character then
+		return nil
+	end
+	local preferred = character:FindFirstChild(config.LimbTarget)
+	if preferred and preferred:IsA("BasePart") then
+		return preferred
+	end
+	if config.LimbTarget == "UpperTorso" or config.LimbTarget == "LowerTorso" then
+		local r6Torso = character:FindFirstChild("Torso")
+		if r6Torso and r6Torso:IsA("BasePart") then
+			return r6Torso
+		end
+	end
+	local head = character:FindFirstChild("Head")
+	if head and head:IsA("BasePart") then
+		return head
+	end
+	local root = character:FindFirstChild("HumanoidRootPart")
+	return root and root:IsA("BasePart") and root or nil
+end
+
+local function restoreModifiedLimbs()
+	for part, orig in pairs(modifiedLimbs) do
+		if part and part.Parent then
+			pcall(function()
+				part.Size = orig.Size
+				part.Transparency = orig.Transparency
+				part.CanCollide = orig.CanCollide
+				part.CanTouch = orig.CanTouch
+			end)
+		end
+		modifiedLimbs[part] = nil
+	end
+end
+
+-- Throttled non-blocking limb pass so RenderStepped never stalls on large lobbies.
+local function stepLimbModifications()
+	if isUnloaded or not isUnlocked then
+		return
+	end
+
+	if not config.LimbModEnabled then
+		if next(modifiedLimbs) ~= nil then
+			restoreModifiedLimbs()
+		end
+		return
+	end
+
+	local clampedSize = math.clamp(config.LimbSize, MIN_LIMB_SIZE, MAX_LIMB_SIZE)
+	local targetSize = Vector3.new(clampedSize, clampedSize, clampedSize)
+	local targetTransparency = math.clamp(config.LimbTransparency, MIN_LIMB_TRANSPARENCY, MAX_LIMB_TRANSPARENCY)
+	local activeParts: { [BasePart]: boolean } = {}
+
+	local players = Players:GetPlayers()
+	for i = 1, #players do
+		local plr = players[i]
+		if plr ~= player then
+			local alive = isPlayerAlive(plr.Character)
+			if alive then
+				local targetPart = resolveTargetPart(plr.Character)
+				if targetPart then
+					activeParts[targetPart] = true
+					if not modifiedLimbs[targetPart] then
+						modifiedLimbs[targetPart] = {
+							Size = targetPart.Size,
+							Transparency = targetPart.Transparency,
+							CanCollide = targetPart.CanCollide,
+							CanTouch = targetPart.CanTouch,
+						}
+					end
+					if targetPart.Size ~= targetSize then
+						targetPart.Size = targetSize
+					end
+					if math.abs(targetPart.Transparency - targetTransparency) > 0.005 then
+						targetPart.Transparency = targetTransparency
+					end
+					if targetPart.CanCollide ~= config.LimbCanCollide then
+						targetPart.CanCollide = config.LimbCanCollide
+					end
+					if targetPart.CanTouch ~= config.LimbCanTouch then
+						targetPart.CanTouch = config.LimbCanTouch
+					end
+				end
+			end
+		end
+	end
+
+	for part, orig in pairs(modifiedLimbs) do
+		if not activeParts[part] then
+			if part and part.Parent then
+				pcall(function()
+					part.Size = orig.Size
+					part.Transparency = orig.Transparency
+					part.CanCollide = orig.CanCollide
+					part.CanTouch = orig.CanTouch
+				end)
+			end
+			modifiedLimbs[part] = nil
+		end
+	end
+end
+
 local function deleteAimedWallLocally()
 	if isUnloaded or not isUnlocked or not config.AltDeleteEnabled then
 		return
@@ -222,7 +384,7 @@ local function deleteAimedWallLocally()
 	end
 end
 
-local function isPlayerAlive(character: Model?): (boolean, Humanoid?, BasePart?)
+function isPlayerAlive(character: Model?): (boolean, Humanoid?, BasePart?)
 	if not character or not character.Parent then
 		return false, nil, nil
 	end
@@ -295,6 +457,8 @@ local function centerPanelOnScreen()
 	local centerX = math.round((viewport.X - panel.AbsoluteSize.X) * 0.5)
 	local centerY = math.round((viewport.Y - panel.AbsoluteSize.Y) * 0.5)
 	panel.Position = UDim2.fromOffset(centerX, centerY)
+	config.PanelX = centerX
+	config.PanelY = centerY
 end
 
 local topBar = Instance.new("Frame")
@@ -368,7 +532,14 @@ trackConnection(dragHandle.InputChanged:Connect(function(input: InputObject)
 end))
 
 trackConnection(UserInputService.InputChanged:Connect(function(input: InputObject)
-	if isUnloaded or not isUnlocked or not dragging then
+	if isUnloaded or not isUnlocked then
+		return
+	end
+	if activeSlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		activeSlider()
+		return
+	end
+	if not dragging then
 		return
 	end
 	if input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
@@ -376,13 +547,18 @@ trackConnection(UserInputService.InputChanged:Connect(function(input: InputObjec
 		local newX = panelStartPos.X.Offset + delta.X
 		local newY = panelStartPos.Y.Offset + delta.Y
 		panel.Position = UDim2.fromOffset(newX, newY)
+		config.PanelX = newX
+		config.PanelY = newY
 	end
 end))
 
 trackConnection(UserInputService.InputEnded:Connect(function(input: InputObject)
-	if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = false
-		dragInput = nil
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		activeSlider = nil
+		if input == dragInput or dragging then
+			dragging = false
+			dragInput = nil
+		end
 	end
 end))
 
@@ -401,16 +577,17 @@ local minimizeCorner = Instance.new("UICorner")
 minimizeCorner.CornerRadius = UDim.new(0, 5)
 minimizeCorner.Parent = minimizeBtn
 
-local function createToggle(labelText: string, yPos: number, initial: boolean, onToggle: (boolean) -> ())
-	local state = initial
+local function createToggle(
+	labelText: string,
+	yPos: number,
+	getState: () -> boolean,
+	onToggle: (boolean) -> ()
+)
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, -20, 0, 34)
 	btn.Position = UDim2.fromOffset(10, yPos)
-	btn.BackgroundColor3 = state and THEME.ToggleOn or THEME.ToggleOff
-	btn.TextColor3 = THEME.TextPrimary
 	btn.Font = Enum.Font.GothamSemibold
 	btn.TextSize = 13
-	btn.Text = string.format("%s  •  %s", labelText, state and "ON" or "OFF")
 	btn.Parent = panel
 	registerBodyElement(btn)
 
@@ -419,22 +596,37 @@ local function createToggle(labelText: string, yPos: number, initial: boolean, o
 	btnCorner.Parent = btn
 
 	local btnStroke = Instance.new("UIStroke")
-	btnStroke.Color = state and THEME.AccentCyan or THEME.PanelStroke
 	btnStroke.Thickness = 1
-	btnStroke.Transparency = state and 0.45 or 0.7
 	btnStroke.Parent = btn
+
+	local function refreshVisual()
+		local enabled = getState()
+		btn.Text = string.format("%s  •  %s", labelText, enabled and "ON" or "OFF")
+		btn.BackgroundColor3 = enabled and THEME.ToggleOn or THEME.ToggleOff
+		btnStroke.Color = enabled and THEME.AccentCyan or THEME.PanelStroke
+		btnStroke.Transparency = enabled and 0.45 or 0.7
+	end
+
+	refreshVisual()
+	table.insert(toggleSyncCallbacks, refreshVisual)
 
 	trackConnection(btn.MouseButton1Click:Connect(function()
 		if isUnloaded or not isUnlocked then
 			return
 		end
-		state = not state
-		btn.Text = string.format("%s  •  %s", labelText, state and "ON" or "OFF")
-		btn.BackgroundColor3 = state and THEME.ToggleOn or THEME.ToggleOff
-		btnStroke.Color = state and THEME.AccentCyan or THEME.PanelStroke
-		btnStroke.Transparency = state and 0.45 or 0.7
-		onToggle(state)
+		local nextState = not getState()
+		onToggle(nextState)
+		refreshVisual()
 	end))
+end
+
+local function syncAllTogglesUI()
+	for _, syncFn in ipairs(toggleSyncCallbacks) do
+		syncFn()
+	end
+	for _, syncFn in ipairs(limbSyncCallbacks) do
+		syncFn()
+	end
 end
 
 local speedRow = Instance.new("Frame")
@@ -580,10 +772,336 @@ trackConnection(plusBtn.MouseButton1Click:Connect(function()
 	end
 end))
 
+-- Limb Target selector row (cycles Head, HumanoidRootPart, UpperTorso, LowerTorso)
+local limbTargetBtn = Instance.new("TextButton")
+limbTargetBtn.Name = "LimbTargetButton"
+limbTargetBtn.Size = UDim2.new(1, -20, 0, 32)
+limbTargetBtn.Position = UDim2.fromOffset(10, 392)
+limbTargetBtn.BackgroundColor3 = THEME.ControlBg
+limbTargetBtn.TextColor3 = THEME.TextPrimary
+limbTargetBtn.Font = Enum.Font.GothamSemibold
+limbTargetBtn.TextSize = 12
+limbTargetBtn.Parent = panel
+registerBodyElement(limbTargetBtn)
+
+local limbTargetCorner = Instance.new("UICorner")
+limbTargetCorner.CornerRadius = UDim.new(0, 7)
+limbTargetCorner.Parent = limbTargetBtn
+
+local limbTargetStroke = Instance.new("UIStroke")
+limbTargetStroke.Color = THEME.PanelStroke
+limbTargetStroke.Thickness = 1
+limbTargetStroke.Transparency = 0.65
+limbTargetStroke.Parent = limbTargetBtn
+
+local function refreshLimbTargetLabel()
+	limbTargetBtn.Text = string.format("Limb Target: %s  [Click]", config.LimbTarget)
+end
+refreshLimbTargetLabel()
+table.insert(limbSyncCallbacks, refreshLimbTargetLabel)
+
+trackConnection(limbTargetBtn.MouseButton1Click:Connect(function()
+	if isUnloaded or not isUnlocked then
+		return
+	end
+	local currentIdx = 1
+	for i, name in ipairs(LIMB_TARGETS) do
+		if name == config.LimbTarget then
+			currentIdx = i
+			break
+		end
+	end
+	config.LimbTarget = LIMB_TARGETS[(currentIdx % #LIMB_TARGETS) + 1]
+	refreshLimbTargetLabel()
+	lastLimbApplyClock = 0
+end))
+
+local function createSlider(
+	name: string,
+	yPos: number,
+	minVal: number,
+	maxVal: number,
+	step: number,
+	formatText: (number) -> string,
+	getVal: () -> number,
+	setVal: (number) -> ()
+)
+	local frame = Instance.new("Frame")
+	frame.Name = name
+	frame.Size = UDim2.new(1, -20, 0, 44)
+	frame.Position = UDim2.fromOffset(10, yPos)
+	frame.BackgroundColor3 = THEME.ControlBg
+	frame.BorderSizePixel = 0
+	frame.Parent = panel
+	registerBodyElement(frame)
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 7)
+	corner.Parent = frame
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, -16, 0, 18)
+	label.Position = UDim2.fromOffset(8, 3)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = THEME.TextPrimary
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Font = Enum.Font.GothamSemibold
+	label.TextSize = 11
+	label.Parent = frame
+
+	local track = Instance.new("TextButton")
+	track.Name = "Track"
+	track.Size = UDim2.new(1, -16, 0, 12)
+	track.Position = UDim2.fromOffset(8, 25)
+	track.BackgroundColor3 = THEME.StepBtnBg
+	track.Text = ""
+	track.AutoButtonColor = false
+	track.Parent = frame
+
+	local trackCorner = Instance.new("UICorner")
+	trackCorner.CornerRadius = UDim.new(0, 6)
+	trackCorner.Parent = track
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(0, 0, 1, 0)
+	fill.BackgroundColor3 = THEME.AccentCyan
+	fill.BorderSizePixel = 0
+	fill.Parent = track
+
+	local fillCorner = Instance.new("UICorner")
+	fillCorner.CornerRadius = UDim.new(0, 6)
+	fillCorner.Parent = fill
+
+	local function refreshSlider()
+		local val = math.clamp(getVal(), minVal, maxVal)
+		local alpha = (val - minVal) / math.max(maxVal - minVal, 1e-6)
+		fill.Size = UDim2.new(math.clamp(alpha, 0, 1), 0, 1, 0)
+		label.Text = formatText(val)
+	end
+
+	local function updateFromPointer()
+		if isUnloaded or not isUnlocked then
+			return
+		end
+		local mouseX = UserInputService:GetMouseLocation().X
+		local absPos = track.AbsolutePosition.X
+		local absSize = math.max(track.AbsoluteSize.X, 1)
+		local alpha = math.clamp((mouseX - absPos) / absSize, 0, 1)
+		local raw = minVal + alpha * (maxVal - minVal)
+		local stepped = math.round(raw / step) * step
+		local clamped = math.clamp(math.round(stepped * 100) / 100, minVal, maxVal)
+		setVal(clamped)
+		refreshSlider()
+		lastLimbApplyClock = 0
+	end
+
+	refreshSlider()
+	table.insert(limbSyncCallbacks, refreshSlider)
+
+	trackConnection(track.InputBegan:Connect(function(input: InputObject)
+		if isUnloaded or not isUnlocked then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			activeSlider = updateFromPointer
+			updateFromPointer()
+		end
+	end))
+end
+
+createSlider("LimbSizeSlider", 430, MIN_LIMB_SIZE, MAX_LIMB_SIZE, 0.5, function(v)
+	return string.format("Limb Size: %.1f", v)
+end, function()
+	return config.LimbSize
+end, function(v)
+	config.LimbSize = v
+end)
+
+createSlider("LimbTransparencySlider", 480, MIN_LIMB_TRANSPARENCY, MAX_LIMB_TRANSPARENCY, 0.05, function(v)
+	return string.format("Limb Transparency: %.2f", v)
+end, function()
+	return config.LimbTransparency
+end, function(v)
+	config.LimbTransparency = v
+end)
+
+local saveSettingsBtn = Instance.new("TextButton")
+saveSettingsBtn.Name = "SaveSettingsButton"
+saveSettingsBtn.Size = UDim2.new(1, -20, 0, 34)
+saveSettingsBtn.Position = UDim2.fromOffset(10, 622)
+saveSettingsBtn.BackgroundColor3 = THEME.SaveBg
+saveSettingsBtn.TextColor3 = THEME.TextPrimary
+saveSettingsBtn.Font = Enum.Font.GothamBold
+saveSettingsBtn.TextSize = 13
+saveSettingsBtn.Text = "Save Settings"
+saveSettingsBtn.Parent = panel
+registerBodyElement(saveSettingsBtn)
+
+local saveCorner = Instance.new("UICorner")
+saveCorner.CornerRadius = UDim.new(0, 7)
+saveCorner.Parent = saveSettingsBtn
+
+local saveFeedbackToken = 0
+
+local function buildConfigSnapshot(): SavedConfigSnapshot
+	return {
+		TracersEnabled = config.TracersEnabled,
+		FovCircleEnabled = config.FovCircleEnabled,
+		SmoothFollowEnabled = config.SmoothFollowEnabled,
+		VelocityLeadEnabled = config.VelocityLeadEnabled,
+		NoclipEnabled = config.NoclipEnabled,
+		AltDeleteEnabled = config.AltDeleteEnabled,
+		LimbModEnabled = config.LimbModEnabled,
+		LimbTarget = config.LimbTarget,
+		LimbSize = config.LimbSize,
+		LimbTransparency = config.LimbTransparency,
+		LimbCanTouch = config.LimbCanTouch,
+		LimbCanCollide = config.LimbCanCollide,
+		ProjectileSpeed = config.ProjectileSpeed,
+		WalkSpeed = config.WalkSpeed,
+		Minimized = config.Minimized,
+		RadiusPixels = config.RadiusPixels,
+		SmoothSpeed = config.SmoothSpeed,
+		PanelX = panel.Position.X.Offset,
+		PanelY = panel.Position.Y.Offset,
+	}
+end
+
+local function loadSnapshotFromAttribute(): SavedConfigSnapshot?
+	local raw = player:GetAttribute(SETTINGS_ATTR)
+	if type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local ok, decoded = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if ok and type(decoded) == "table" then
+		return decoded :: SavedConfigSnapshot
+	end
+	return nil
+end
+
+local function persistSnapshot(snapshot: SavedConfigSnapshot): boolean
+	savedSettingsPreset = snapshot
+
+	local encodedOk, encoded = pcall(function()
+		return HttpService:JSONEncode(snapshot)
+	end)
+	if encodedOk and type(encoded) == "string" then
+		pcall(function()
+			player:SetAttribute(SETTINGS_ATTR, encoded)
+		end)
+	end
+
+	local persistedRemote = false
+	if settingsRemote and settingsRemote:IsA("RemoteFunction") then
+		local ok, result = pcall(function()
+			return settingsRemote:InvokeServer("Save", snapshot)
+		end)
+		persistedRemote = ok and result == true
+	end
+	return persistedRemote
+end
+
+local function saveCurrentSettings()
+	if isUnloaded or not isUnlocked then
+		return
+	end
+
+	local snapshot = buildConfigSnapshot()
+	local persistedRemote = persistSnapshot(snapshot)
+
+	saveFeedbackToken += 1
+	local currentToken = saveFeedbackToken
+	saveSettingsBtn.Text = persistedRemote and "Saved!" or "Saved (Local)"
+
+	task.delay(1.2, function()
+		if currentToken == saveFeedbackToken and not isUnloaded and saveSettingsBtn.Parent then
+			saveSettingsBtn.Text = "Save Settings"
+		end
+	end)
+end
+
+local function applyMinimizedState(minimized: boolean)
+	config.Minimized = minimized
+	panel.Size = minimized and MINIMIZED_SIZE or EXPANDED_SIZE
+	minimizeBtn.Text = minimized and "+" or "-"
+	for _, obj in ipairs(bodyElements) do
+		obj.Visible = not minimized
+	end
+end
+
+local function applySavedSettingsIfAny()
+	if not savedSettingsPreset then
+		savedSettingsPreset = loadSnapshotFromAttribute()
+	end
+	if not savedSettingsPreset then
+		return
+	end
+
+	config.TracersEnabled = savedSettingsPreset.TracersEnabled
+	config.FovCircleEnabled = savedSettingsPreset.FovCircleEnabled
+	config.SmoothFollowEnabled = savedSettingsPreset.SmoothFollowEnabled
+	config.VelocityLeadEnabled = savedSettingsPreset.VelocityLeadEnabled
+	config.NoclipEnabled = savedSettingsPreset.NoclipEnabled
+	config.AltDeleteEnabled = savedSettingsPreset.AltDeleteEnabled
+	config.LimbModEnabled = savedSettingsPreset.LimbModEnabled == true
+	if type(savedSettingsPreset.LimbTarget) == "string" then
+		config.LimbTarget = savedSettingsPreset.LimbTarget
+	end
+	if type(savedSettingsPreset.LimbSize) == "number" then
+		config.LimbSize = math.clamp(savedSettingsPreset.LimbSize, MIN_LIMB_SIZE, MAX_LIMB_SIZE)
+	end
+	if type(savedSettingsPreset.LimbTransparency) == "number" then
+		config.LimbTransparency = math.clamp(savedSettingsPreset.LimbTransparency, MIN_LIMB_TRANSPARENCY, MAX_LIMB_TRANSPARENCY)
+	end
+	config.LimbCanTouch = savedSettingsPreset.LimbCanTouch == true
+	config.LimbCanCollide = savedSettingsPreset.LimbCanCollide == true
+	config.ProjectileSpeed = savedSettingsPreset.ProjectileSpeed
+	config.RadiusPixels = savedSettingsPreset.RadiusPixels
+	config.Minimized = savedSettingsPreset.Minimized
+
+	if type(savedSettingsPreset.PanelX) == "number" and type(savedSettingsPreset.PanelY) == "number" then
+		config.PanelX = savedSettingsPreset.PanelX
+		config.PanelY = savedSettingsPreset.PanelY
+		panel.AnchorPoint = Vector2.new(0, 0)
+		panel.Position = UDim2.fromOffset(savedSettingsPreset.PanelX, savedSettingsPreset.PanelY)
+	end
+
+	setWalkSpeed(savedSettingsPreset.WalkSpeed)
+	setSmoothSpeed(savedSettingsPreset.SmoothSpeed)
+	syncAllTogglesUI()
+
+	fovRing.Visible = config.FovCircleEnabled
+	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
+
+	if not config.TracersEnabled then
+		for _, line in pairs(tracerLines) do
+			line.Visible = false
+		end
+	end
+
+	if config.NoclipEnabled then
+		rebuildNoclipCache(player.Character)
+		stepCharacterNoclip()
+	else
+		restoreCharacterCollisions()
+	end
+
+	if not config.AltDeleteEnabled then
+		restoreHiddenParts()
+	end
+
+	lastLimbApplyClock = 0
+	stepLimbModifications()
+end
+
+trackConnection(saveSettingsBtn.MouseButton1Click:Connect(saveCurrentSettings))
+
 local unloadBtn = Instance.new("TextButton")
 unloadBtn.Name = "UnloadButton"
 unloadBtn.Size = UDim2.new(1, -20, 0, 34)
-unloadBtn.Position = UDim2.fromOffset(10, 396)
+unloadBtn.Position = UDim2.fromOffset(10, 664)
 unloadBtn.BackgroundColor3 = THEME.UnloadBg
 unloadBtn.TextColor3 = THEME.TextPrimary
 unloadBtn.Font = Enum.Font.GothamBold
@@ -596,14 +1114,70 @@ local unloadCorner = Instance.new("UICorner")
 unloadCorner.CornerRadius = UDim.new(0, 7)
 unloadCorner.Parent = unloadBtn
 
-local function applyMinimizedState(minimized: boolean)
-	config.Minimized = minimized
-	panel.Size = minimized and MINIMIZED_SIZE or EXPANDED_SIZE
-	minimizeBtn.Text = minimized and "+" or "-"
-	for _, obj in ipairs(bodyElements) do
-		obj.Visible = not minimized
+local function clearTracerLines()
+	for plr, line in pairs(tracerLines) do
+		if line then
+			line:Destroy()
+		end
+		tracerLines[plr] = nil
 	end
 end
+
+local function unloadTitanX()
+	if isUnloaded then
+		return
+	end
+
+	if isUnlocked then
+		persistSnapshot(buildConfigSnapshot())
+	end
+
+	isUnloaded = true
+	isUnlocked = false
+	dragging = false
+	dragInput = nil
+	activeSlider = nil
+
+	config.TracersEnabled = false
+	config.SmoothFollowEnabled = false
+	config.FovCircleEnabled = false
+	config.NoclipEnabled = false
+	config.AltDeleteEnabled = false
+	config.LimbModEnabled = false
+	config.WalkSpeed = DEFAULT_WALKSPEED
+
+	clearSpeedLockConnections()
+	applyWalkSpeed(DEFAULT_WALKSPEED)
+	restoreCharacterCollisions()
+	restoreHiddenParts()
+	restoreModifiedLimbs()
+	clearTracerLines()
+
+	for _, conn in ipairs(connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(connections)
+	table.clear(bodyElements)
+	table.clear(toggleSyncCallbacks)
+	table.clear(limbSyncCallbacks)
+
+	if screenGui then
+		pcall(function()
+			screenGui:Destroy()
+		end)
+	end
+
+	local scriptRef = script
+	if scriptRef and scriptRef:IsA("LuaSourceContainer") then
+		pcall(function()
+			scriptRef:Destroy()
+		end)
+	end
+end
+
+trackConnection(unloadBtn.MouseButton1Click:Connect(unloadTitanX))
 
 trackConnection(minimizeBtn.MouseButton1Click:Connect(function()
 	if not isUnloaded and isUnlocked then
@@ -695,8 +1269,24 @@ local function unlockTitanX()
 
 	fovRing.Visible = config.FovCircleEnabled
 	panel.Visible = true
-	applyMinimizedState(false)
-	centerPanelOnScreen()
+	applySavedSettingsIfAny()
+	applyMinimizedState(config.Minimized)
+	if not savedSettingsPreset or type(savedSettingsPreset.PanelX) ~= "number" or type(savedSettingsPreset.PanelY) ~= "number" then
+		centerPanelOnScreen()
+	end
+
+	if settingsRemote and settingsRemote:IsA("RemoteFunction") then
+		task.spawn(function()
+			local ok, remoteData = pcall(function()
+				return settingsRemote:InvokeServer("Load")
+			end)
+			if ok and type(remoteData) == "table" and not isUnloaded then
+				savedSettingsPreset = remoteData :: SavedConfigSnapshot
+				applySavedSettingsIfAny()
+				applyMinimizedState(config.Minimized)
+			end
+		end)
+	end
 
 	if player.Character then
 		attachSpeedLock(player.Character)
@@ -761,15 +1351,6 @@ trackConnection(player.CharacterAdded:Connect(function(character)
 		stepCharacterNoclip()
 	end
 end))
-
-local function clearTracerLines()
-	for plr, line in pairs(tracerLines) do
-		if line then
-			line:Destroy()
-		end
-		tracerLines[plr] = nil
-	end
-end
 
 local function getOrCreateTracerLine(targetPlayer: Player): Frame
 	local existing = tracerLines[targetPlayer]
@@ -836,183 +1417,3 @@ local function updateTracerLines(camera: Camera)
 			end
 		end
 	end
-end
-
-trackConnection(Players.PlayerAdded:Connect(function(plr)
-	if not isUnloaded and plr ~= player then
-		getOrCreateTracerLine(plr)
-	end
-end))
-
-trackConnection(Players.PlayerRemoving:Connect(function(plr)
-	if tracerLines[plr] then
-		tracerLines[plr]:Destroy()
-		tracerLines[plr] = nil
-	end
-end))
-
-for _, plr in ipairs(Players:GetPlayers()) do
-	if plr ~= player then
-		getOrCreateTracerLine(plr)
-	end
-end
-
-createToggle("Tracers", 48, config.TracersEnabled, function(enabled)
-	config.TracersEnabled = enabled
-	if not enabled then
-		for _, line in pairs(tracerLines) do
-			line.Visible = false
-		end
-	end
-end)
-
-createToggle("FOV Circle", 90, config.FovCircleEnabled, function(enabled)
-	config.FovCircleEnabled = enabled
-	fovRing.Visible = enabled
-end)
-
-createToggle("Camera Smooth", 132, config.SmoothFollowEnabled, function(enabled)
-	config.SmoothFollowEnabled = enabled
-end)
-
-createToggle("Velocity Lead", 174, config.VelocityLeadEnabled, function(enabled)
-	config.VelocityLeadEnabled = enabled
-end)
-
-createToggle("Noclip", 216, config.NoclipEnabled, function(enabled)
-	config.NoclipEnabled = enabled
-	if enabled then
-		rebuildNoclipCache(player.Character)
-		stepCharacterNoclip()
-	else
-		restoreCharacterCollisions()
-	end
-end)
-
-createToggle("Alt Delete", 258, config.AltDeleteEnabled, function(enabled)
-	config.AltDeleteEnabled = enabled
-	if not enabled then
-		restoreHiddenParts()
-	end
-end)
-
-trackConnection(UserInputService.InputBegan:Connect(function(input, gameProcessed)
-	if isUnloaded or not isUnlocked or gameProcessed then
-		return
-	end
-	if input.KeyCode == Enum.KeyCode.P then
-		if not panel.Visible then
-			panel.Visible = true
-			applyMinimizedState(false)
-			centerPanelOnScreen()
-		else
-			panel.Visible = false
-		end
-	elseif input.KeyCode == Enum.KeyCode.LeftAlt or input.KeyCode == Enum.KeyCode.RightAlt then
-		deleteAimedWallLocally()
-	end
-end))
-
-local function getPredictedPosition(part: BasePart, cameraPos: Vector3): Vector3
-	if not config.VelocityLeadEnabled or config.ProjectileSpeed <= 0 then
-		return part.Position
-	end
-	local distance = (part.Position - cameraPos).Magnitude
-	local travelTime = distance / config.ProjectileSpeed
-	return part.Position + (part.AssemblyLinearVelocity * travelTime)
-end
-
-local function getNearestHeadInRadius(centerScreen: Vector2, maxRadius: number): BasePart?
-	local camera = workspace.CurrentCamera
-	if not camera then
-		return nil
-	end
-
-	local bestPart: BasePart? = nil
-	local bestDist = maxRadius
-
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= player then
-			local alive, _, head = isPlayerAlive(plr.Character)
-			if alive and head then
-				local screenPos, onScreen = camera:WorldToViewportPoint(head.Position)
-				if onScreen and screenPos.Z > 0 then
-					local dist = (Vector2.new(screenPos.X, screenPos.Y) - centerScreen).Magnitude
-					if dist <= bestDist then
-						bestDist = dist
-						bestPart = head
-					end
-				end
-			end
-		end
-	end
-
-	return bestPart
-end
-
-trackConnection(RunService.Stepped:Connect(function()
-	if isUnloaded or not isUnlocked or not config.NoclipEnabled then
-		return
-	end
-	stepCharacterNoclip()
-end))
-
-trackConnection(RunService.RenderStepped:Connect(function(dt: number)
-	if isUnloaded or not isUnlocked then
-		return
-	end
-
-	local camera = workspace.CurrentCamera
-	if not camera then
-		return
-	end
-
-	updateTracerLines(camera)
-
-	local viewportSize = camera.ViewportSize
-	local screenCenter = Vector2.new(viewportSize.X * 0.5, viewportSize.Y * 0.5)
-	fovRing.Position = UDim2.fromOffset(screenCenter.X, screenCenter.Y)
-	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
-
-	if config.SmoothFollowEnabled then
-		local targetHead = getNearestHeadInRadius(screenCenter, config.RadiusPixels)
-		if targetHead then
-			local alpha = 1 - math.exp(-config.SmoothSpeed * dt)
-			local currentPos = camera.CFrame.Position
-			local aimPoint = getPredictedPosition(targetHead, currentPos)
-			local goalCFrame = CFrame.lookAt(currentPos, aimPoint)
-			camera.CFrame = camera.CFrame:Lerp(goalCFrame, alpha)
-		end
-	end
-end))
-
-local function unloadTitanX()
-	if isUnloaded then
-		return
-	end
-	isUnloaded = true
-	config.TracersEnabled = false
-	config.SmoothFollowEnabled = false
-	config.FovCircleEnabled = false
-	config.NoclipEnabled = false
-	config.AltDeleteEnabled = false
-	config.WalkSpeed = DEFAULT_WALKSPEED
-
-	restoreHiddenParts()
-	restoreCharacterCollisions()
-	clearSpeedLockConnections()
-	applyWalkSpeed(DEFAULT_WALKSPEED)
-
-	for _, conn in ipairs(connections) do
-		conn:Disconnect()
-	end
-	table.clear(connections)
-
-	clearTracerLines()
-
-	if screenGui then
-		screenGui:Destroy()
-	end
-end
-
-trackConnection(unloadBtn.MouseButton1Click:Connect(unloadTitanX))
