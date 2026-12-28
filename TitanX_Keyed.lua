@@ -32,8 +32,6 @@ local SERVER_LOCK = {
 	OnlineEnabled = false, -- Set to true once OnlineEndpoint is configured
 	OnlineEndpoint = "", -- e.g. "https://your-serverlock-api.example.com/keys"
 	OnlineAuthHeader = "", -- optional Bearer/API key header value
-	EnforceServerLock = false,
-	FailClosedWithoutServer = false,
 	AllowFirstClaim = true,
 	SingleDeviceOnly = true,
 	PurchasePromptText = "This key is locked to the first device that claimed it.\nPurchase a key to access TITANX.",
@@ -133,8 +131,6 @@ type SavedConfigSnapshot = {
 	Minimized: boolean,
 	RadiusPixels: number,
 	SmoothSpeed: number,
-	EnforceServerLock: boolean,
-	FailClosedWithoutServer: boolean,
 	SingleDeviceOnly: boolean,
 	PanelX: number?,
 	PanelY: number?,
@@ -388,7 +384,7 @@ local function queryRemoteKey(action: string, key: string, deviceId: string): (b
 	return true, allowed, reason, markedUsed
 end
 
--- state: "empty" | "invalid" | "unused" | "owned" | "used_other" | "no_server"
+-- state: "empty" | "invalid" | "unused" | "owned" | "used_other"
 local function detectKeyState(enteredKey: string): (string, string)
 	local trimmed = string.match(enteredKey, "^%s*(.-)%s*$") or ""
 	if trimmed == "" then
@@ -419,17 +415,13 @@ local function detectKeyState(enteredKey: string): (string, string)
 		if allowed == true then
 			return "owned", "Key Detector: USED by this device (locked)."
 		end
-		return "unused", "Key Detector: UNUSED (available for first device lock)."
-	end
-
-	if SERVER_LOCK.EnforceServerLock and SERVER_LOCK.FailClosedWithoutServer then
-		return "no_server", "Key Detector: ServerLock required (cannot verify)."
+		return "unused", "Key Detector: UNUSED (locks to this device on use)."
 	end
 
 	if owner == deviceId then
 		return "owned", "Key Detector: USED by this device (locked)."
 	end
-	return "unused", "Key Detector: UNUSED (ready to lock to device)."
+	return "unused", "Key Detector: UNUSED (locks to this device on use)."
 end
 
 local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boolean, string, boolean)
@@ -463,10 +455,6 @@ local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boole
 			return false, reason or SERVER_LOCK.PurchasePromptText, usedByOther
 		end
 		return false, SERVER_LOCK.PurchasePromptText, true
-	end
-
-	if SERVER_LOCK.EnforceServerLock and SERVER_LOCK.FailClosedWithoutServer then
-		return false, "ServerLock offline. Cannot verify or claim key.", false
 	end
 
 	if existingOwner == deviceId then
@@ -1446,7 +1434,7 @@ speedPlusBtn.Parent = speedRow
 
 local speedPlusCorner = Instance.new("UICorner")
 speedPlusCorner.CornerRadius = UDim.new(0, 5)
-speedPlusCorner.Parent = speedPlusBtn
+speedPlusBtn.Parent = speedRow
 
 local function setWalkSpeed(newSpeed: number)
 	config.WalkSpeed = math.clamp(newSpeed, MIN_WALKSPEED, MAX_WALKSPEED)
@@ -1733,28 +1721,10 @@ end, function()
 	return config.ProjectileSpeed
 end, setProjectileSpeed, settingsSyncCallbacks)
 
-createToggle(configSection, "Enforce ServerLock", 88, function()
-	return SERVER_LOCK.EnforceServerLock
-end, function(v)
-	SERVER_LOCK.EnforceServerLock = v
-end, settingsSyncCallbacks)
-
-createToggle(configSection, "Fail-Closed Gate", 132, function()
-	return SERVER_LOCK.FailClosedWithoutServer
-end, function(v)
-	SERVER_LOCK.FailClosedWithoutServer = v
-end, settingsSyncCallbacks)
-
-createToggle(configSection, "Single-Device Lock", 176, function()
-	return SERVER_LOCK.SingleDeviceOnly
-end, function(v)
-	SERVER_LOCK.SingleDeviceOnly = v
-end, settingsSyncCallbacks)
-
 local saveSettingsBtn = Instance.new("TextButton")
 saveSettingsBtn.Name = "SaveSettingsButton"
 saveSettingsBtn.Size = UDim2.new(0.5, -4, 0, 38)
-saveSettingsBtn.Position = UDim2.fromOffset(0, 224)
+saveSettingsBtn.Position = UDim2.fromOffset(0, 92)
 saveSettingsBtn.BackgroundColor3 = THEME.SaveBg
 saveSettingsBtn.TextColor3 = THEME.TextPrimary
 saveSettingsBtn.Font = Enum.Font.GothamBold
@@ -1769,7 +1739,7 @@ saveCorner.Parent = saveSettingsBtn
 local resetDefaultsBtn = Instance.new("TextButton")
 resetDefaultsBtn.Name = "ResetDefaultsButton"
 resetDefaultsBtn.Size = UDim2.new(0.5, -4, 0, 38)
-resetDefaultsBtn.Position = UDim2.new(0.5, 4, 0, 224)
+resetDefaultsBtn.Position = UDim2.new(0.5, 4, 0, 92)
 resetDefaultsBtn.BackgroundColor3 = THEME.StepBtnBg
 resetDefaultsBtn.TextColor3 = THEME.AccentGold
 resetDefaultsBtn.Font = Enum.Font.GothamBold
@@ -1784,7 +1754,7 @@ resetCorner.Parent = resetDefaultsBtn
 local reLockBtn = Instance.new("TextButton")
 reLockBtn.Name = "ReLockKeyGateButton"
 reLockBtn.Size = UDim2.new(0.5, -4, 0, 38)
-reLockBtn.Position = UDim2.fromOffset(0, 270)
+reLockBtn.Position = UDim2.fromOffset(0, 138)
 reLockBtn.BackgroundColor3 = THEME.ControlBg
 reLockBtn.TextColor3 = THEME.AccentGold
 reLockBtn.Font = Enum.Font.GothamBold
@@ -1799,7 +1769,7 @@ reLockCorner.Parent = reLockBtn
 local unloadBtn = Instance.new("TextButton")
 unloadBtn.Name = "UnloadButton"
 unloadBtn.Size = UDim2.new(0.5, -4, 0, 38)
-unloadBtn.Position = UDim2.new(0.5, 4, 0, 270)
+unloadBtn.Position = UDim2.new(0.5, 4, 0, 138)
 unloadBtn.BackgroundColor3 = THEME.UnloadBg
 unloadBtn.TextColor3 = THEME.TextPrimary
 unloadBtn.Font = Enum.Font.GothamBold
@@ -1832,8 +1802,6 @@ local function buildConfigSnapshot(): SavedConfigSnapshot
 		Minimized = config.Minimized,
 		RadiusPixels = config.RadiusPixels,
 		SmoothSpeed = config.SmoothSpeed,
-		EnforceServerLock = SERVER_LOCK.EnforceServerLock,
-		FailClosedWithoutServer = SERVER_LOCK.FailClosedWithoutServer,
 		SingleDeviceOnly = SERVER_LOCK.SingleDeviceOnly,
 		PanelX = panel.Position.X.Offset,
 		PanelY = panel.Position.Y.Offset,
@@ -1917,8 +1885,6 @@ local function resetDefaults()
 	config.RadiusPixels = 140
 	config.SmoothSpeed = 15
 
-	SERVER_LOCK.EnforceServerLock = false
-	SERVER_LOCK.FailClosedWithoutServer = false
 	SERVER_LOCK.SingleDeviceOnly = true
 
 	restoreCharacterCollisions()
@@ -2009,15 +1975,7 @@ local function applySavedSettingsIfAny()
 	if type(savedSettingsPreset.SmoothSpeed) == "number" then
 		config.SmoothSpeed = math.clamp(savedSettingsPreset.SmoothSpeed, MIN_SMOOTH, MAX_SMOOTH)
 	end
-	if type(savedSettingsPreset.EnforceServerLock) == "boolean" then
-		SERVER_LOCK.EnforceServerLock = savedSettingsPreset.EnforceServerLock
-	end
-	if type(savedSettingsPreset.FailClosedWithoutServer) == "boolean" then
-		SERVER_LOCK.FailClosedWithoutServer = savedSettingsPreset.FailClosedWithoutServer
-	end
-	if type(savedSettingsPreset.SingleDeviceOnly) == "boolean" then
-		SERVER_LOCK.SingleDeviceOnly = savedSettingsPreset.SingleDeviceOnly
-	end
+	SERVER_LOCK.SingleDeviceOnly = true
 	config.Minimized = savedSettingsPreset.Minimized == true
 
 	if type(savedSettingsPreset.PanelX) == "number" and type(savedSettingsPreset.PanelY) == "number" then
@@ -2051,7 +2009,7 @@ local function refreshKeyDetectorUI()
 			return
 		end
 		keyDetectorLabel.Text = labelText
-		if state == "used_other" or state == "invalid" or state == "no_server" then
+		if state == "used_other" or state == "invalid" then
 			keyDetectorLabel.TextColor3 = THEME.ErrorText
 		elseif state == "owned" or state == "unused" then
 			keyDetectorLabel.TextColor3 = THEME.ValidText
