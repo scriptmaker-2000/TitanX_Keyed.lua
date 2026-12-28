@@ -1,12 +1,16 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
 local REQUIRED_KEY = "TitanX2025x2026"
 local SESSION_CLAIMED_KEYS: { [string]: number } = {}
+local SETTINGS_ATTR = "TitanXSavedConfig_" .. tostring(player.UserId)
+local settingsRemote = ReplicatedStorage:FindFirstChild("TitanXSettings")
 
 local DEFAULT_WALKSPEED = 16
 local MIN_WALKSPEED = 1
@@ -629,11 +633,8 @@ saveCorner.Parent = saveSettingsBtn
 
 local saveFeedbackToken = 0
 
-local function saveCurrentSettings()
-	if isUnloaded or not isUnlocked then
-		return
-	end
-	savedSettingsPreset = {
+local function buildConfigSnapshot(): SavedConfigSnapshot
+	return {
 		TracersEnabled = config.TracersEnabled,
 		FovCircleEnabled = config.FovCircleEnabled,
 		SmoothFollowEnabled = config.SmoothFollowEnabled,
@@ -646,10 +647,50 @@ local function saveCurrentSettings()
 		RadiusPixels = config.RadiusPixels,
 		SmoothSpeed = config.SmoothSpeed,
 	}
+end
+
+local function loadSnapshotFromAttribute(): SavedConfigSnapshot?
+	local raw = player:GetAttribute(SETTINGS_ATTR)
+	if type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local ok, decoded = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if ok and type(decoded) == "table" then
+		return decoded :: SavedConfigSnapshot
+	end
+	return nil
+end
+
+local function saveCurrentSettings()
+	if isUnloaded or not isUnlocked then
+		return
+	end
+
+	local snapshot = buildConfigSnapshot()
+	savedSettingsPreset = snapshot
+
+	local encodedOk, encoded = pcall(function()
+		return HttpService:JSONEncode(snapshot)
+	end)
+	if encodedOk and type(encoded) == "string" then
+		pcall(function()
+			player:SetAttribute(SETTINGS_ATTR, encoded)
+		end)
+	end
+
+	local persistedRemote = false
+	if settingsRemote and settingsRemote:IsA("RemoteFunction") then
+		local ok, result = pcall(function()
+			return settingsRemote:InvokeServer("Save", snapshot)
+		end)
+		persistedRemote = ok and result == true
+	end
 
 	saveFeedbackToken += 1
 	local currentToken = saveFeedbackToken
-	saveSettingsBtn.Text = "Saved!"
+	saveSettingsBtn.Text = persistedRemote and "Saved!" or "Saved (Local)"
 
 	task.delay(1.2, function()
 		if currentToken == saveFeedbackToken and not isUnloaded and saveSettingsBtn.Parent then
@@ -658,7 +699,19 @@ local function saveCurrentSettings()
 	end)
 end
 
+local function applyMinimizedState(minimized: boolean)
+	config.Minimized = minimized
+	panel.Size = minimized and MINIMIZED_SIZE or EXPANDED_SIZE
+	minimizeBtn.Text = minimized and "+" or "-"
+	for _, obj in ipairs(bodyElements) do
+		obj.Visible = not minimized
+	end
+end
+
 local function applySavedSettingsIfAny()
+	if not savedSettingsPreset then
+		savedSettingsPreset = loadSnapshotFromAttribute()
+	end
 	if not savedSettingsPreset then
 		return
 	end
@@ -715,15 +768,6 @@ registerBodyElement(unloadBtn)
 local unloadCorner = Instance.new("UICorner")
 unloadCorner.CornerRadius = UDim.new(0, 7)
 unloadCorner.Parent = unloadBtn
-
-local function applyMinimizedState(minimized: boolean)
-	config.Minimized = minimized
-	panel.Size = minimized and MINIMIZED_SIZE or EXPANDED_SIZE
-	minimizeBtn.Text = minimized and "+" or "-"
-	for _, obj in ipairs(bodyElements) do
-		obj.Visible = not minimized
-	end
-end
 
 trackConnection(minimizeBtn.MouseButton1Click:Connect(function()
 	if not isUnloaded and isUnlocked then
@@ -815,9 +859,22 @@ local function unlockTitanX()
 
 	fovRing.Visible = config.FovCircleEnabled
 	panel.Visible = true
-	applyMinimizedState(false)
-	centerPanelOnScreen()
 	applySavedSettingsIfAny()
+	applyMinimizedState(config.Minimized)
+	centerPanelOnScreen()
+
+	if settingsRemote and settingsRemote:IsA("RemoteFunction") then
+		task.spawn(function()
+			local ok, remoteData = pcall(function()
+				return settingsRemote:InvokeServer("Load")
+			end)
+			if ok and type(remoteData) == "table" and not isUnloaded then
+				savedSettingsPreset = remoteData :: SavedConfigSnapshot
+				applySavedSettingsIfAny()
+				applyMinimizedState(config.Minimized)
+			end
+		end)
+	end
 
 	if player.Character then
 		attachSpeedLock(player.Character)
@@ -1104,48 +1161,16 @@ trackConnection(RunService.RenderStepped:Connect(function(dt: number)
 
 	local viewportSize = camera.ViewportSize
 	local screenCenter = Vector2.new(viewportSize.X * 0.5, viewportSize.Y * 0.5)
-	fovRing.Position = UDim2.fromOffset(screenCenter.X, screenCenter.Y)
 	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
+	fovRing.Visible = config.FovCircleEnabled
 
 	if config.SmoothFollowEnabled then
 		local targetHead = getNearestHeadInRadius(screenCenter, config.RadiusPixels)
 		if targetHead then
-			local alpha = 1 - math.exp(-config.SmoothSpeed * dt)
-			local currentPos = camera.CFrame.Position
-			local aimPoint = getPredictedPosition(targetHead, currentPos)
-			local goalCFrame = CFrame.lookAt(currentPos, aimPoint)
-			camera.CFrame = camera.CFrame:Lerp(goalCFrame, alpha)
+			local predictedPos = getPredictedPosition(targetHead, camera.CFrame.Position)
+			local desiredCFrame = CFrame.lookAt(camera.CFrame.Position, predictedPos)
+			local alpha = math.clamp(dt * config.SmoothSpeed, 0, 1)
+			camera.CFrame = camera.CFrame:Lerp(desiredCFrame, alpha)
 		end
 	end
 end))
-
-local function unloadTitanX()
-	if isUnloaded then
-		return
-	end
-	isUnloaded = true
-	config.TracersEnabled = false
-	config.SmoothFollowEnabled = false
-	config.FovCircleEnabled = false
-	config.NoclipEnabled = false
-	config.AltDeleteEnabled = false
-	config.WalkSpeed = DEFAULT_WALKSPEED
-
-	restoreHiddenParts()
-	restoreCharacterCollisions()
-	clearSpeedLockConnections()
-	applyWalkSpeed(DEFAULT_WALKSPEED)
-
-	for _, conn in ipairs(connections) do
-		conn:Disconnect()
-	end
-	table.clear(connections)
-
-	clearTracerLines()
-
-	if screenGui then
-		screenGui:Destroy()
-	end
-end
-
-trackConnection(unloadBtn.MouseButton1Click:Connect(unloadTitanX))
