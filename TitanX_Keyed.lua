@@ -8,17 +8,37 @@ local RbxAnalyticsService = game:GetService("RbxAnalyticsService")
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
+local VALID_KEYS: { [string]: boolean } = {
+	["TitanX2025x2026"] = true,
+	["TX-ALPHA-9041"] = true,
+	["TX-BRAVO-3817"] = true,
+	["TX-CHARLIE-6250"] = true,
+	["TX-DELTA-7729"] = true,
+	["TX-ECHO-1584"] = true,
+	["TX-FOXTROT-4902"] = true,
+	["TX-GOLF-8361"] = true,
+	["TX-HOTEL-2195"] = true,
+	["TX-INDIA-5478"] = true,
+	["TX-JULIET-9603"] = true,
+	["TX-KILO-3046"] = true,
+	["TX-LIMA-6812"] = true,
+	["TX-MIKE-1279"] = true,
+}
+
 local SERVER_LOCK = {
+	ValidKeys = VALID_KEYS,
 	RequiredKey = "TitanX2025x2026",
 	RemoteName = "TitanXSettings",
+	OnlineEnabled = true,
+	OnlineEndpoint = "", -- e.g. "https://your-serverlock-api.example.com/keys"
+	OnlineAuthHeader = "", -- optional Bearer/API key header value
 	EnforceServerLock = true,
 	FailClosedWithoutServer = true,
 	AllowFirstClaim = true,
 	SingleDeviceOnly = true,
-	PurchasePromptText = "Key TitanX2025x2026 is locked to the first device that claimed it.\nPurchase a key to access TITANX.",
+	PurchasePromptText = "This key is locked to the first device that claimed it.\nPurchase a key to access TITANX.",
 }
 
-local REQUIRED_KEY = SERVER_LOCK.RequiredKey
 local LOCK_GLOBAL_ATTR = "TitanXUsedKeysGlobal"
 local SESSION_CLAIMED_KEYS: { [string]: string } = {}
 local KEY_LOCKS_ATTR = "TitanXKeyLocksGlobal"
@@ -176,6 +196,10 @@ local function registerBodyElement(obj: GuiObject)
 	return obj
 end
 
+local function isValidKey(key: string): boolean
+	return SERVER_LOCK.ValidKeys[key] == true
+end
+
 local function computeCameraAlpha(smoothSpeed: number, dt: number): number
 	local clamped = math.clamp(smoothSpeed, MIN_SMOOTH, MAX_SMOOTH)
 	local rate = clamped * 0.12
@@ -280,10 +304,76 @@ local function parseRemoteKeyResult(res1: any, res2: any): (boolean?, string?, b
 	return nil, nil, false, nil
 end
 
+local function queryOnlineServerLock(action: string, key: string, deviceId: string): (boolean, boolean?, string?, boolean)
+	local endpoint = SERVER_LOCK.OnlineEndpoint
+	if not SERVER_LOCK.OnlineEnabled or type(endpoint) ~= "string" or endpoint == "" then
+		return false, nil, nil, false
+	end
+
+	local headers: { [string]: string } = {
+		["Content-Type"] = "application/json",
+	}
+	if SERVER_LOCK.OnlineAuthHeader ~= "" then
+		headers["Authorization"] = SERVER_LOCK.OnlineAuthHeader
+	end
+
+	local payload = HttpService:JSONEncode({
+		action = action,
+		key = key,
+		deviceId = deviceId,
+		userId = player.UserId,
+		placeId = game.PlaceId,
+	})
+
+	local requestFn: any = (syn and syn.request) or (http and http.request) or http_request or request
+	local ok, response = pcall(function()
+		if type(requestFn) == "function" then
+			return requestFn({
+				Url = endpoint,
+				Method = "POST",
+				Headers = headers,
+				Body = payload,
+			})
+		end
+		return HttpService:RequestAsync({
+			Url = endpoint,
+			Method = "POST",
+			Headers = headers,
+			Body = payload,
+		})
+	end)
+
+	if not ok or type(response) ~= "table" then
+		return false, nil, "Online ServerLock unreachable.", true
+	end
+	local statusCode = tonumber(response.StatusCode) or 0
+	if statusCode < 200 or statusCode >= 300 or type(response.Body) ~= "string" then
+		return false, nil, "Online ServerLock HTTP error.", true
+	end
+
+	local decodeOk, decoded = pcall(function()
+		return HttpService:JSONDecode(response.Body)
+	end)
+	if not decodeOk or type(decoded) ~= "table" then
+		return false, nil, "Online ServerLock invalid payload.", true
+	end
+
+	local allowed, reason, markedUsed, ownerId = parseRemoteKeyResult(decoded, nil)
+	if ownerId and ownerId ~= "" then
+		lockKeyToDevice(key, ownerId)
+	end
+	return true, allowed, reason, markedUsed
+end
+
 local function queryRemoteKey(action: string, key: string, deviceId: string): (boolean, boolean?, string?, boolean)
+	local onlineOk, onlineAllowed, onlineReason, onlineUsed = queryOnlineServerLock(action, key, deviceId)
+	if onlineOk then
+		return true, onlineAllowed, onlineReason, onlineUsed
+	end
+
 	local remote = ReplicatedStorage:FindFirstChild(SERVER_LOCK.RemoteName) or settingsRemote
 	if not (remote and remote:IsA("RemoteFunction")) then
-		return false, nil, "ServerLock remote missing (" .. SERVER_LOCK.RemoteName .. ").", true
+		return false, nil, "Online ServerLock & remote missing (" .. SERVER_LOCK.RemoteName .. ").", true
 	end
 	local ok, r1, r2 = pcall(function()
 		return remote:InvokeServer(action, key, deviceId)
@@ -304,7 +394,7 @@ local function detectKeyState(enteredKey: string): (string, string)
 	if trimmed == "" then
 		return "empty", "Key Detector: Waiting for key..."
 	end
-	if trimmed ~= REQUIRED_KEY then
+	if not isValidKey(trimmed) then
 		return "invalid", "Key Detector: Invalid key."
 	end
 
@@ -333,7 +423,7 @@ local function detectKeyState(enteredKey: string): (string, string)
 	end
 
 	if SERVER_LOCK.EnforceServerLock and SERVER_LOCK.FailClosedWithoutServer then
-		return "no_server", "Key Detector: ServerLock required (cannot verify)."
+		return "no_server", "Key Detector: Online ServerLock required (cannot verify)."
 	end
 
 	if owner == deviceId then
@@ -345,9 +435,9 @@ end
 local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boolean, string, boolean)
 	local trimmed = string.match(enteredKey, "^%s*(.-)%s*$") or ""
 	if trimmed == "" then
-		return false, "Invalid key - enter " .. REQUIRED_KEY .. ".", false
+		return false, "Invalid key - enter a valid TITANX key.", false
 	end
-	if trimmed ~= REQUIRED_KEY then
+	if not isValidKey(trimmed) then
 		return false, "Invalid key.", false
 	end
 
@@ -376,7 +466,7 @@ local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boole
 	end
 
 	if SERVER_LOCK.EnforceServerLock and SERVER_LOCK.FailClosedWithoutServer then
-		return false, "ServerLock offline. Cannot verify or claim key.", false
+		return false, "Online ServerLock offline. Cannot verify or claim key.", false
 	end
 
 	if existingOwner == deviceId then
@@ -828,7 +918,7 @@ keyStatus.TextColor3 = THEME.TextMuted
 keyStatus.TextWrapped = true
 keyStatus.Font = Enum.Font.Gotham
 keyStatus.TextSize = 11
-keyStatus.Text = "ServerLock active. First device claims the key."
+keyStatus.Text = "Online ServerLock active. First device claims the key."
 keyStatus.ZIndex = 21
 keyStatus.Parent = keyGate
 
@@ -1330,7 +1420,7 @@ speedMinusBtn.Parent = speedRow
 
 local speedMinusCorner = Instance.new("UICorner")
 speedMinusCorner.CornerRadius = UDim.new(0, 5)
-speedMinusCorner.Parent = speedMinusBtn
+speedMinusBtn.Parent = speedRow
 
 local speedLabel = Instance.new("TextLabel")
 speedLabel.Name = "SpeedValue"
