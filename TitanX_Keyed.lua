@@ -1417,3 +1417,219 @@ local function updateTracerLines(camera: Camera)
 			end
 		end
 	end
+end
+
+trackConnection(Players.PlayerAdded:Connect(function(plr)
+	if not isUnloaded and plr ~= player then
+		getOrCreateTracerLine(plr)
+	end
+end))
+
+trackConnection(Players.PlayerRemoving:Connect(function(plr)
+	if tracerLines[plr] then
+		tracerLines[plr]:Destroy()
+		tracerLines[plr] = nil
+	end
+end))
+
+for _, plr in ipairs(Players:GetPlayers()) do
+	if plr ~= player then
+		getOrCreateTracerLine(plr)
+	end
+end
+
+createToggle("Tracers", 48, function()
+	return config.TracersEnabled
+end, function(enabled)
+	config.TracersEnabled = enabled
+	if not enabled then
+		for _, line in pairs(tracerLines) do
+			line.Visible = false
+		end
+	end
+end)
+
+createToggle("FOV Circle", 90, function()
+	return config.FovCircleEnabled
+end, function(enabled)
+	config.FovCircleEnabled = enabled
+	fovRing.Visible = enabled
+end)
+
+createToggle("Camera Smooth", 132, function()
+	return config.SmoothFollowEnabled
+end, function(enabled)
+	config.SmoothFollowEnabled = enabled
+end)
+
+createToggle("Velocity Lead", 174, function()
+	return config.VelocityLeadEnabled
+end, function(enabled)
+	config.VelocityLeadEnabled = enabled
+end)
+
+createToggle("Noclip", 216, function()
+	return config.NoclipEnabled
+end, function(enabled)
+	config.NoclipEnabled = enabled
+	if enabled then
+		rebuildNoclipCache(player.Character)
+		stepCharacterNoclip()
+	else
+		restoreCharacterCollisions()
+	end
+end)
+
+createToggle("Alt Delete", 258, function()
+	return config.AltDeleteEnabled
+end, function(enabled)
+	config.AltDeleteEnabled = enabled
+	if not enabled then
+		restoreHiddenParts()
+	end
+end)
+
+createToggle("Limb Mod", 530, function()
+	return config.LimbModEnabled
+end, function(enabled)
+	config.LimbModEnabled = enabled
+	lastLimbApplyClock = 0
+	stepLimbModifications()
+end)
+
+createToggle("Limb CanTouch", 572, function()
+	return config.LimbCanTouch
+end, function(enabled)
+	config.LimbCanTouch = enabled
+	lastLimbApplyClock = 0
+end)
+
+createToggle("Limb CanCollide", 572, function()
+	return config.LimbCanCollide
+end, function(enabled)
+	config.LimbCanCollide = enabled
+	lastLimbApplyClock = 0
+end)
+
+-- Separate Y rows so Limb CanTouch and Limb CanCollide do not overlap
+panel:FindFirstChild("SaveSettingsButton")
+local canTouchBtn: GuiObject? = nil
+local canCollideBtn: GuiObject? = nil
+for _, obj in ipairs(bodyElements) do
+	if obj:IsA("TextButton") then
+		if string.find(obj.Text, "Limb CanTouch", 1, true) then
+			canTouchBtn = obj
+		elseif string.find(obj.Text, "Limb CanCollide", 1, true) then
+			canCollideBtn = obj
+		end
+	end
+end
+if canTouchBtn then
+	canTouchBtn.Position = UDim2.fromOffset(10, 572)
+	canTouchBtn.Size = UDim2.new(0.5, -14, 0, 34)
+end
+if canCollideBtn then
+	canCollideBtn.Position = UDim2.new(0.5, 4, 0, 572)
+	canCollideBtn.Size = UDim2.new(0.5, -14, 0, 34)
+end
+
+trackConnection(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if isUnloaded or not isUnlocked or gameProcessed then
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.P then
+		if not panel.Visible then
+			panel.Visible = true
+			applyMinimizedState(false)
+			if type(config.PanelX) == "number" and type(config.PanelY) == "number" then
+				panel.Position = UDim2.fromOffset(config.PanelX, config.PanelY)
+			else
+				centerPanelOnScreen()
+			end
+		else
+			panel.Visible = false
+		end
+	elseif input.KeyCode == Enum.KeyCode.LeftAlt or input.KeyCode == Enum.KeyCode.RightAlt then
+		deleteAimedWallLocally()
+	end
+end))
+
+local function getPredictedPosition(part: BasePart, cameraPos: Vector3): Vector3
+	if not config.VelocityLeadEnabled or config.ProjectileSpeed <= 0 then
+		return part.Position
+	end
+	local distance = (part.Position - cameraPos).Magnitude
+	local travelTime = distance / config.ProjectileSpeed
+	return part.Position + (part.AssemblyLinearVelocity * travelTime)
+end
+
+local function getNearestHeadInRadius(centerScreen: Vector2, maxRadius: number): BasePart?
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return nil
+	end
+
+	local bestPart: BasePart? = nil
+	local bestDist = maxRadius
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player then
+			local alive, _, head = isPlayerAlive(plr.Character)
+			if alive and head then
+				local screenPos, onScreen = camera:WorldToViewportPoint(head.Position)
+				if onScreen and screenPos.Z > 0 then
+					local dist = (Vector2.new(screenPos.X, screenPos.Y) - centerScreen).Magnitude
+					if dist <= bestDist then
+						bestDist = dist
+						bestPart = head
+					end
+				end
+			end
+		end
+	end
+
+	return bestPart
+end
+
+trackConnection(RunService.Stepped:Connect(function()
+	if isUnloaded or not isUnlocked or not config.NoclipEnabled then
+		return
+	end
+	stepCharacterNoclip()
+end))
+
+trackConnection(RunService.RenderStepped:Connect(function(dt: number)
+	if isUnloaded or not isUnlocked then
+		return
+	end
+
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	updateTracerLines(camera)
+
+	local now = os.clock()
+	if now - lastLimbApplyClock >= LIMB_APPLY_INTERVAL then
+		lastLimbApplyClock = now
+		stepLimbModifications()
+	end
+
+	local viewportSize = camera.ViewportSize
+	local screenCenter = Vector2.new(viewportSize.X * 0.5, viewportSize.Y * 0.5)
+	fovRing.Position = UDim2.fromOffset(screenCenter.X, screenCenter.Y)
+	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
+	fovRing.Visible = config.FovCircleEnabled
+
+	if config.SmoothFollowEnabled then
+		local targetHead = getNearestHeadInRadius(screenCenter, config.RadiusPixels)
+		if targetHead then
+			local alpha = 1 - math.exp(-config.SmoothSpeed * dt)
+			local currentPos = camera.CFrame.Position
+			local aimPoint = getPredictedPosition(targetHead, currentPos)
+			local goalCFrame = CFrame.lookAt(currentPos, aimPoint)
+			camera.CFrame = camera.CFrame:Lerp(goalCFrame, alpha)
+		end
+	end
+end))
