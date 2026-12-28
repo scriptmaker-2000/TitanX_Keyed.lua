@@ -38,7 +38,7 @@ local LIMB_TARGETS = { "Head", "HumanoidRootPart", "UpperTorso", "LowerTorso" }
 local SIDEBAR_WIDTH = 136
 local EXPANDED_SIZE = UDim2.fromOffset(500, 560)
 local MINIMIZED_SIZE = UDim2.fromOffset(500, 48)
-local KEY_BOX_SIZE = UDim2.fromOffset(312, 196)
+local KEY_BOX_SIZE = UDim2.fromOffset(330, 214)
 local INITIAL_POS = UDim2.fromOffset(20, 80)
 
 -- Gold & Purple palette
@@ -58,6 +58,7 @@ local THEME = {
 	TextPrimary = Color3.fromRGB(250, 245, 255),
 	TextMuted = Color3.fromRGB(194, 174, 224),
 	ErrorText = Color3.fromRGB(245, 96, 122),
+	ValidText = Color3.fromRGB(118, 232, 165),
 	UnloadBg = Color3.fromRGB(132, 28, 62),
 }
 
@@ -126,8 +127,10 @@ local usedKeyRegistry: { [string]: string } = {}
 local isUnloaded = false
 local isUnlocked = false
 local isUpdatingSpeed = false
+local isKicking = false
 local activeSlider: (() -> ())? = nil
 local lastLimbApplyClock = 0
+local detectToken = 0
 
 local connections: { RBXScriptConnection } = {}
 local speedLockConnections: { RBXScriptConnection } = {}
@@ -228,16 +231,6 @@ local function getKeyOwner(key: string): string?
 	return nil
 end
 
-local function formatKeyGateError(reason: string?, isUsed: boolean): string
-	if isUsed then
-		return "Invalid key - " .. REQUIRED_KEY .. " already used on another device"
-	end
-	if reason and reason ~= "" then
-		return reason
-	end
-	return "Invalid key"
-end
-
 local function parseRemoteKeyResult(res1: any, res2: any): (boolean?, string?, boolean)
 	if type(res1) == "table" then
 		local allowed = res1.allowed == true
@@ -258,13 +251,50 @@ local function parseRemoteKeyResult(res1: any, res2: any): (boolean?, string?, b
 	return nil, nil, false
 end
 
+-- state: "empty" | "invalid" | "unused" | "owned" | "used_other"
+local function detectKeyState(enteredKey: string): (string, string)
+	local trimmed = string.match(enteredKey, "^%s*(.-)%s*$") or ""
+	if trimmed == "" then
+		return "empty", "Key Detector: Waiting for key..."
+	end
+	if trimmed ~= REQUIRED_KEY then
+		return "invalid", "Key Detector: Invalid key."
+	end
+
+	local deviceId = getDeviceId()
+
+	if settingsRemote and settingsRemote:IsA("RemoteFunction") then
+		local ok, r1, r2 = pcall(function()
+			return settingsRemote:InvokeServer("CheckKey", trimmed, deviceId)
+		end)
+		if ok then
+			local allowed, reason, markedUsed = parseRemoteKeyResult(r1, r2)
+			if allowed == true then
+				return "owned", "Key Detector: Locked to this device."
+			elseif allowed == false and markedUsed then
+				return "used_other", reason or "Key Detector: Key already used by another device. Purchase a key."
+			end
+		end
+	end
+
+	local owner = getKeyOwner(trimmed)
+	if owner then
+		if owner == deviceId then
+			return "owned", "Key Detector: Locked to this device."
+		end
+		return "used_other", "Key Detector: Key already used by another device. Purchase a key."
+	end
+
+	return "unused", "Key Detector: Key is unused (ready to lock to this device)."
+end
+
 local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boolean, string, boolean)
 	local trimmed = string.match(enteredKey, "^%s*(.-)%s*$") or ""
 	if trimmed == "" then
-		return false, "Invalid key", false
+		return false, "Invalid key - enter " .. REQUIRED_KEY .. ".", false
 	end
 	if trimmed ~= REQUIRED_KEY then
-		return false, "Invalid key", false
+		return false, "Invalid key.", false
 	end
 
 	local deviceId = getDeviceId()
@@ -278,10 +308,10 @@ local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boole
 			local allowed, reason, markedUsed = parseRemoteKeyResult(r1, r2)
 			if allowed == true then
 				lockKeyToDevice(trimmed, deviceId)
-				return true, reason or "Key locked to this device.", true
+				return true, reason or "Key locked to this device.", false
 			elseif allowed == false then
-				local isUsedByOther = markedUsed or (action == "ClaimKey")
-				return false, formatKeyGateError(reason, isUsedByOther), isUsedByOther
+				local usedByOther = markedUsed or (action == "ClaimKey")
+				return false, reason or "This key has already been used by another device. Please purchase a key.", usedByOther
 			end
 		end
 	end
@@ -289,17 +319,37 @@ local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boole
 	local owner = getKeyOwner(trimmed)
 	if owner then
 		if owner == deviceId then
-			return true, "Verified on locked device.", true
+			return true, "Verified on locked device.", false
 		end
-		return false, formatKeyGateError(nil, true), true
+		return false, "This key has already been used by another device. Please purchase a key.", true
 	end
 
 	if not allowClaim then
-		return false, "Enter " .. REQUIRED_KEY .. " to lock to this device.", false
+		return false, "Key is unused. Click Unlock & Lock Device to claim.", false
 	end
 
 	lockKeyToDevice(trimmed, deviceId)
-	return true, "Unlocked and locked to this device.", true
+	return true, "Unlocked and locked to this device.", false
+end
+
+local function kickForUsedKey(message: string)
+	if isKicking then
+		return
+	end
+	isKicking = true
+	isUnlocked = false
+
+	pcall(function()
+		if settingsRemote and settingsRemote:IsA("RemoteFunction") then
+			settingsRemote:InvokeServer("ReportUsedKey", REQUIRED_KEY, getDeviceId())
+		end
+	end)
+
+	task.delay(0.45, function()
+		pcall(function()
+			player:Kick(message)
+		end)
+	end)
 end
 
 local function isPlayerAlive(character: Model?): (boolean, Humanoid?, BasePart?)
@@ -672,20 +722,35 @@ keyGateStroke.Thickness = 1.25
 keyGateStroke.Parent = keyGate
 
 local keyTitle = Instance.new("TextLabel")
-keyTitle.Size = UDim2.new(1, -20, 0, 28)
-keyTitle.Position = UDim2.fromOffset(10, 12)
+keyTitle.Size = UDim2.new(1, -20, 0, 26)
+keyTitle.Position = UDim2.fromOffset(10, 10)
 keyTitle.BackgroundTransparency = 1
-keyTitle.Text = "TITANX  •  KEY LOCK"
+keyTitle.Text = "TITANX  •  KEY GATE"
 keyTitle.TextColor3 = THEME.AccentGold
 keyTitle.Font = Enum.Font.GothamBlack
 keyTitle.TextSize = 14
 keyTitle.ZIndex = 21
 keyTitle.Parent = keyGate
 
+local keyDetectorLabel = Instance.new("TextLabel")
+keyDetectorLabel.Size = UDim2.new(1, -24, 0, 20)
+keyDetectorLabel.Position = UDim2.fromOffset(12, 36)
+keyDetectorLabel.BackgroundColor3 = THEME.ControlBg
+keyDetectorLabel.Text = "Key Detector: Waiting for key..."
+keyDetectorLabel.TextColor3 = THEME.TextMuted
+keyDetectorLabel.Font = Enum.Font.GothamSemibold
+keyDetectorLabel.TextSize = 10
+keyDetectorLabel.ZIndex = 21
+keyDetectorLabel.Parent = keyGate
+
+local keyDetectorCorner = Instance.new("UICorner")
+keyDetectorCorner.CornerRadius = UDim.new(0, 4)
+keyDetectorCorner.Parent = keyDetectorLabel
+
 local keyInput = Instance.new("TextBox")
 keyInput.Name = "KeyInput"
 keyInput.Size = UDim2.new(1, -24, 0, 36)
-keyInput.Position = UDim2.fromOffset(12, 48)
+keyInput.Position = UDim2.fromOffset(12, 64)
 keyInput.BackgroundColor3 = THEME.ControlBg
 keyInput.TextColor3 = THEME.TextPrimary
 keyInput.PlaceholderText = "Enter license key..."
@@ -704,7 +769,7 @@ keyInputCorner.Parent = keyInput
 local keySubmitBtn = Instance.new("TextButton")
 keySubmitBtn.Name = "UnlockButton"
 keySubmitBtn.Size = UDim2.new(1, -24, 0, 36)
-keySubmitBtn.Position = UDim2.fromOffset(12, 94)
+keySubmitBtn.Position = UDim2.fromOffset(12, 108)
 keySubmitBtn.BackgroundColor3 = THEME.ToggleOn
 keySubmitBtn.TextColor3 = THEME.AccentGold
 keySubmitBtn.Font = Enum.Font.GothamBold
@@ -718,14 +783,14 @@ keySubmitCorner.CornerRadius = UDim.new(0, 6)
 keySubmitCorner.Parent = keySubmitBtn
 
 local keyStatus = Instance.new("TextLabel")
-keyStatus.Size = UDim2.new(1, -24, 0, 34)
-keyStatus.Position = UDim2.fromOffset(12, 138)
+keyStatus.Size = UDim2.new(1, -24, 0, 52)
+keyStatus.Position = UDim2.fromOffset(12, 150)
 keyStatus.BackgroundTransparency = 1
 keyStatus.TextColor3 = THEME.TextMuted
 keyStatus.TextWrapped = true
 keyStatus.Font = Enum.Font.Gotham
 keyStatus.TextSize = 11
-keyStatus.Text = "Key locked to first device that claims it."
+keyStatus.Text = "Single-device lock active. Enter your key to verify."
 keyStatus.ZIndex = 21
 keyStatus.Parent = keyGate
 
@@ -1576,6 +1641,27 @@ local function applySavedSettingsIfAny()
 	syncAllTogglesUI()
 end
 
+local function refreshKeyDetectorUI()
+	detectToken += 1
+	local currentToken = detectToken
+	local textSnapshot = keyInput.Text
+
+	task.spawn(function()
+		local state, labelText = detectKeyState(textSnapshot)
+		if currentToken ~= detectToken or isUnloaded or isKicking then
+			return
+		end
+		keyDetectorLabel.Text = labelText
+		if state == "used_other" or state == "invalid" then
+			keyDetectorLabel.TextColor3 = THEME.ErrorText
+		elseif state == "owned" or state == "unused" then
+			keyDetectorLabel.TextColor3 = THEME.ValidText
+		else
+			keyDetectorLabel.TextColor3 = THEME.TextMuted
+		end
+	end)
+end
+
 local function unlockPanel()
 	isUnlocked = true
 	keyGate.Visible = false
@@ -1584,21 +1670,26 @@ local function unlockPanel()
 	applySavedSettingsIfAny()
 end
 
-local function lockKeyGateForDevice(message: string)
-	isUnlocked = false
-	panel.Visible = false
-	keyGate.Visible = true
-	keyStatus.TextColor3 = THEME.ErrorText
-	keyStatus.Text = message
-end
-
 local function handleUnlockAttempt()
-	if isUnloaded then
+	if isUnloaded or isKicking then
 		return
 	end
-	local ok, message, isUsed = verifyOrClaimKey(keyInput.Text, true)
+	local ok, message, usedByOtherDevice = verifyOrClaimKey(keyInput.Text, true)
+	refreshKeyDetectorUI()
+
+	if usedByOtherDevice then
+		local kickMsg = "This key has already been used by another device. Please purchase a key to continue."
+		keyStatus.TextColor3 = THEME.ErrorText
+		keyStatus.Text = kickMsg
+		keySubmitBtn.Active = false
+		keyInput.Active = false
+		kickForUsedKey(kickMsg)
+		return
+	end
+
 	if not ok then
-		lockKeyGateForDevice(formatKeyGateError(message, isUsed))
+		keyStatus.TextColor3 = THEME.ErrorText
+		keyStatus.Text = message
 		return
 	end
 
@@ -1607,8 +1698,10 @@ local function handleUnlockAttempt()
 	unlockPanel()
 end
 
+trackConnection(keyInput:GetPropertyChangedSignal("Text"):Connect(refreshKeyDetectorUI))
 trackConnection(keySubmitBtn.MouseButton1Click:Connect(handleUnlockAttempt))
 trackConnection(keyInput.FocusLost:Connect(function(enterPressed: boolean)
+	refreshKeyDetectorUI()
 	if enterPressed then
 		handleUnlockAttempt()
 	end
@@ -1664,20 +1757,6 @@ trackConnection(RunService.RenderStepped:Connect(function(dt: number)
 end))
 
 selectSection(activeSectionName)
-
-task.defer(function()
-	if isUnloaded then
-		return
-	end
-	local alreadyOwned, statusMsg, isUsed = verifyOrClaimKey(REQUIRED_KEY, false)
-	if alreadyOwned then
-		unlockPanel()
-	elseif isUsed then
-		lockKeyGateForDevice(formatKeyGateError(statusMsg, true))
-	else
-		keyGate.Visible = true
-		panel.Visible = false
-		keyStatus.TextColor3 = THEME.TextMuted
-		keyStatus.Text = statusMsg
-	end
-end)
+panel.Visible = false
+keyGate.Visible = true
+refreshKeyDetectorUI()
