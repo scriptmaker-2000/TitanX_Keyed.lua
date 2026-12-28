@@ -230,7 +230,7 @@ end
 
 local function formatKeyGateError(reason: string?, isUsed: boolean): string
 	if isUsed then
-		return "Invalid - key locked to another device"
+		return "Invalid key - " .. REQUIRED_KEY .. " already used on another device"
 	end
 	if reason and reason ~= "" then
 		return reason
@@ -295,7 +295,7 @@ local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boole
 	end
 
 	if not allowClaim then
-		return false, "Enter key to lock to this device.", false
+		return false, "Enter " .. REQUIRED_KEY .. " to lock to this device.", false
 	end
 
 	lockKeyToDevice(trimmed, deviceId)
