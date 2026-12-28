@@ -1,16 +1,12 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
-local HttpService = game:GetService("HttpService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
 local REQUIRED_KEY = "TitanX2025x2026"
 local SESSION_CLAIMED_KEYS: { [string]: number } = {}
-local SETTINGS_ATTR = "TitanXSavedConfig_" .. tostring(player.UserId)
-local settingsRemote = ReplicatedStorage:FindFirstChild("TitanXSettings")
 
 local DEFAULT_WALKSPEED = 16
 local MIN_WALKSPEED = 1
@@ -23,7 +19,7 @@ local SMOOTH_STEP = 5
 local MAX_RAY_DISTANCE = 500
 local TRACER_COLOR = Color3.fromRGB(60, 220, 110)
 
-local EXPANDED_SIZE = UDim2.fromOffset(264, 524)
+local EXPANDED_SIZE = UDim2.fromOffset(264, 480)
 local MINIMIZED_SIZE = UDim2.fromOffset(264, 46)
 local KEY_BOX_SIZE = UDim2.fromOffset(276, 174)
 local INITIAL_POS = UDim2.fromOffset(20, 80)
@@ -35,7 +31,6 @@ local THEME = {
 	ControlBg = Color3.fromRGB(26, 30, 38),
 	ToggleOff = Color3.fromRGB(33, 37, 47),
 	ToggleOn = Color3.fromRGB(28, 118, 178),
-	SaveBg = Color3.fromRGB(32, 128, 86),
 	StepBtnBg = Color3.fromRGB(44, 50, 64),
 	AccentCyan = Color3.fromRGB(0, 205, 255),
 	TextPrimary = Color3.fromRGB(244, 247, 252),
@@ -50,22 +45,6 @@ type HiddenPartState = {
 	LocalTransparencyModifier: number,
 }
 
-type SavedConfigSnapshot = {
-	TracersEnabled: boolean,
-	FovCircleEnabled: boolean,
-	SmoothFollowEnabled: boolean,
-	VelocityLeadEnabled: boolean,
-	NoclipEnabled: boolean,
-	AltDeleteEnabled: boolean,
-	ProjectileSpeed: number,
-	WalkSpeed: number,
-	Minimized: boolean,
-	RadiusPixels: number,
-	SmoothSpeed: number,
-	PanelX: number?,
-	PanelY: number?,
-}
-
 local config = {
 	TracersEnabled = true,
 	FovCircleEnabled = true,
@@ -78,12 +57,7 @@ local config = {
 	Minimized = false,
 	RadiusPixels = 140,
 	SmoothSpeed = 10,
-	PanelX = INITIAL_POS.X.Offset,
-	PanelY = INITIAL_POS.Y.Offset,
 }
-
-local savedSettingsPreset: SavedConfigSnapshot? = nil
-local toggleSyncCallbacks: { () -> () } = {}
 
 local isUnloaded = false
 local isUnlocked = false
@@ -321,8 +295,6 @@ local function centerPanelOnScreen()
 	local centerX = math.round((viewport.X - panel.AbsoluteSize.X) * 0.5)
 	local centerY = math.round((viewport.Y - panel.AbsoluteSize.Y) * 0.5)
 	panel.Position = UDim2.fromOffset(centerX, centerY)
-	config.PanelX = centerX
-	config.PanelY = centerY
 end
 
 local topBar = Instance.new("Frame")
@@ -404,8 +376,6 @@ trackConnection(UserInputService.InputChanged:Connect(function(input: InputObjec
 		local newX = panelStartPos.X.Offset + delta.X
 		local newY = panelStartPos.Y.Offset + delta.Y
 		panel.Position = UDim2.fromOffset(newX, newY)
-		config.PanelX = newX
-		config.PanelY = newY
 	end
 end))
 
@@ -431,17 +401,16 @@ local minimizeCorner = Instance.new("UICorner")
 minimizeCorner.CornerRadius = UDim.new(0, 5)
 minimizeCorner.Parent = minimizeBtn
 
-local function createToggle(
-	labelText: string,
-	yPos: number,
-	getState: () -> boolean,
-	onToggle: (boolean) -> ()
-)
+local function createToggle(labelText: string, yPos: number, initial: boolean, onToggle: (boolean) -> ())
+	local state = initial
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, -20, 0, 34)
 	btn.Position = UDim2.fromOffset(10, yPos)
+	btn.BackgroundColor3 = state and THEME.ToggleOn or THEME.ToggleOff
+	btn.TextColor3 = THEME.TextPrimary
 	btn.Font = Enum.Font.GothamSemibold
 	btn.TextSize = 13
+	btn.Text = string.format("%s  •  %s", labelText, state and "ON" or "OFF")
 	btn.Parent = panel
 	registerBodyElement(btn)
 
@@ -450,34 +419,22 @@ local function createToggle(
 	btnCorner.Parent = btn
 
 	local btnStroke = Instance.new("UIStroke")
+	btnStroke.Color = state and THEME.AccentCyan or THEME.PanelStroke
 	btnStroke.Thickness = 1
+	btnStroke.Transparency = state and 0.45 or 0.7
 	btnStroke.Parent = btn
-
-	local function refreshVisual()
-		local enabled = getState()
-		btn.Text = string.format("%s  •  %s", labelText, enabled and "ON" or "OFF")
-		btn.BackgroundColor3 = enabled and THEME.ToggleOn or THEME.ToggleOff
-		btnStroke.Color = enabled and THEME.AccentCyan or THEME.PanelStroke
-		btnStroke.Transparency = enabled and 0.45 or 0.7
-	end
-
-	refreshVisual()
-	table.insert(toggleSyncCallbacks, refreshVisual)
 
 	trackConnection(btn.MouseButton1Click:Connect(function()
 		if isUnloaded or not isUnlocked then
 			return
 		end
-		local nextState = not getState()
-		onToggle(nextState)
-		refreshVisual()
+		state = not state
+		btn.Text = string.format("%s  •  %s", labelText, state and "ON" or "OFF")
+		btn.BackgroundColor3 = state and THEME.ToggleOn or THEME.ToggleOff
+		btnStroke.Color = state and THEME.AccentCyan or THEME.PanelStroke
+		btnStroke.Transparency = state and 0.45 or 0.7
+		onToggle(state)
 	end))
-end
-
-local function syncAllTogglesUI()
-	for _, syncFn in ipairs(toggleSyncCallbacks) do
-		syncFn()
-	end
 end
 
 local speedRow = Instance.new("Frame")
@@ -623,162 +580,10 @@ trackConnection(plusBtn.MouseButton1Click:Connect(function()
 	end
 end))
 
-local saveSettingsBtn = Instance.new("TextButton")
-saveSettingsBtn.Name = "SaveSettingsButton"
-saveSettingsBtn.Size = UDim2.new(1, -20, 0, 34)
-saveSettingsBtn.Position = UDim2.fromOffset(10, 394)
-saveSettingsBtn.BackgroundColor3 = THEME.SaveBg
-saveSettingsBtn.TextColor3 = THEME.TextPrimary
-saveSettingsBtn.Font = Enum.Font.GothamBold
-saveSettingsBtn.TextSize = 13
-saveSettingsBtn.Text = "Save Settings"
-saveSettingsBtn.Parent = panel
-registerBodyElement(saveSettingsBtn)
-
-local saveCorner = Instance.new("UICorner")
-saveCorner.CornerRadius = UDim.new(0, 7)
-saveCorner.Parent = saveSettingsBtn
-
-local saveFeedbackToken = 0
-
-local function buildConfigSnapshot(): SavedConfigSnapshot
-	return {
-		TracersEnabled = config.TracersEnabled,
-		FovCircleEnabled = config.FovCircleEnabled,
-		SmoothFollowEnabled = config.SmoothFollowEnabled,
-		VelocityLeadEnabled = config.VelocityLeadEnabled,
-		NoclipEnabled = config.NoclipEnabled,
-		AltDeleteEnabled = config.AltDeleteEnabled,
-		ProjectileSpeed = config.ProjectileSpeed,
-		WalkSpeed = config.WalkSpeed,
-		Minimized = config.Minimized,
-		RadiusPixels = config.RadiusPixels,
-		SmoothSpeed = config.SmoothSpeed,
-		PanelX = panel.Position.X.Offset,
-		PanelY = panel.Position.Y.Offset,
-	}
-end
-
-local function loadSnapshotFromAttribute(): SavedConfigSnapshot?
-	local raw = player:GetAttribute(SETTINGS_ATTR)
-	if type(raw) ~= "string" or raw == "" then
-		return nil
-	end
-	local ok, decoded = pcall(function()
-		return HttpService:JSONDecode(raw)
-	end)
-	if ok and type(decoded) == "table" then
-		return decoded :: SavedConfigSnapshot
-	end
-	return nil
-end
-
-local function persistSnapshot(snapshot: SavedConfigSnapshot): boolean
-	savedSettingsPreset = snapshot
-
-	local encodedOk, encoded = pcall(function()
-		return HttpService:JSONEncode(snapshot)
-	end)
-	if encodedOk and type(encoded) == "string" then
-		pcall(function()
-			player:SetAttribute(SETTINGS_ATTR, encoded)
-		end)
-	end
-
-	local persistedRemote = false
-	if settingsRemote and settingsRemote:IsA("RemoteFunction") then
-		local ok, result = pcall(function()
-			return settingsRemote:InvokeServer("Save", snapshot)
-		end)
-		persistedRemote = ok and result == true
-	end
-	return persistedRemote
-end
-
-local function saveCurrentSettings()
-	if isUnloaded or not isUnlocked then
-		return
-	end
-
-	local snapshot = buildConfigSnapshot()
-	local persistedRemote = persistSnapshot(snapshot)
-
-	saveFeedbackToken += 1
-	local currentToken = saveFeedbackToken
-	saveSettingsBtn.Text = persistedRemote and "Saved!" or "Saved (Local)"
-
-	task.delay(1.2, function()
-		if currentToken == saveFeedbackToken and not isUnloaded and saveSettingsBtn.Parent then
-			saveSettingsBtn.Text = "Save Settings"
-		end
-	end)
-end
-
-local function applyMinimizedState(minimized: boolean)
-	config.Minimized = minimized
-	panel.Size = minimized and MINIMIZED_SIZE or EXPANDED_SIZE
-	minimizeBtn.Text = minimized and "+" or "-"
-	for _, obj in ipairs(bodyElements) do
-		obj.Visible = not minimized
-	end
-end
-
-local function applySavedSettingsIfAny()
-	if not savedSettingsPreset then
-		savedSettingsPreset = loadSnapshotFromAttribute()
-	end
-	if not savedSettingsPreset then
-		return
-	end
-
-	config.TracersEnabled = savedSettingsPreset.TracersEnabled
-	config.FovCircleEnabled = savedSettingsPreset.FovCircleEnabled
-	config.SmoothFollowEnabled = savedSettingsPreset.SmoothFollowEnabled
-	config.VelocityLeadEnabled = savedSettingsPreset.VelocityLeadEnabled
-	config.NoclipEnabled = savedSettingsPreset.NoclipEnabled
-	config.AltDeleteEnabled = savedSettingsPreset.AltDeleteEnabled
-	config.ProjectileSpeed = savedSettingsPreset.ProjectileSpeed
-	config.RadiusPixels = savedSettingsPreset.RadiusPixels
-	config.Minimized = savedSettingsPreset.Minimized
-
-	if type(savedSettingsPreset.PanelX) == "number" and type(savedSettingsPreset.PanelY) == "number" then
-		config.PanelX = savedSettingsPreset.PanelX
-		config.PanelY = savedSettingsPreset.PanelY
-		panel.AnchorPoint = Vector2.new(0, 0)
-		panel.Position = UDim2.fromOffset(savedSettingsPreset.PanelX, savedSettingsPreset.PanelY)
-	end
-
-	setWalkSpeed(savedSettingsPreset.WalkSpeed)
-	setSmoothSpeed(savedSettingsPreset.SmoothSpeed)
-	syncAllTogglesUI()
-
-	fovRing.Visible = config.FovCircleEnabled
-	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
-
-	if not config.TracersEnabled then
-		for _, line in pairs(tracerLines) do
-			line.Visible = false
-		end
-	end
-
-	if config.NoclipEnabled then
-		rebuildNoclipCache(player.Character)
-		stepCharacterNoclip()
-	else
-		restoreCharacterCollisions()
-	end
-
-	if not config.AltDeleteEnabled then
-		restoreHiddenParts()
-	end
-end
-
-trackConnection(saveSettingsBtn.MouseButton1Click:Connect(saveCurrentSettings))
-
 local unloadBtn = Instance.new("TextButton")
 unloadBtn.Name = "UnloadButton"
 unloadBtn.Size = UDim2.new(1, -20, 0, 34)
-unloadBtn.Position = UDim2.fromOffset(10, 436)
+unloadBtn.Position = UDim2.fromOffset(10, 396)
 unloadBtn.BackgroundColor3 = THEME.UnloadBg
 unloadBtn.TextColor3 = THEME.TextPrimary
 unloadBtn.Font = Enum.Font.GothamBold
@@ -791,60 +596,14 @@ local unloadCorner = Instance.new("UICorner")
 unloadCorner.CornerRadius = UDim.new(0, 7)
 unloadCorner.Parent = unloadBtn
 
-local function clearTracerLines()
-	for plr, line in pairs(tracerLines) do
-		if line then
-			line:Destroy()
-		end
-		tracerLines[plr] = nil
+local function applyMinimizedState(minimized: boolean)
+	config.Minimized = minimized
+	panel.Size = minimized and MINIMIZED_SIZE or EXPANDED_SIZE
+	minimizeBtn.Text = minimized and "+" or "-"
+	for _, obj in ipairs(bodyElements) do
+		obj.Visible = not minimized
 	end
 end
-
-local function unloadTitanX()
-	if isUnloaded then
-		return
-	end
-
-	-- Save last-used settings before tearing down
-	if isUnlocked then
-		persistSnapshot(buildConfigSnapshot())
-	end
-
-	isUnloaded = true
-	isUnlocked = false
-	dragging = false
-	dragInput = nil
-
-	clearSpeedLockConnections()
-	applyWalkSpeed(DEFAULT_WALKSPEED)
-	restoreCharacterCollisions()
-	restoreHiddenParts()
-	clearTracerLines()
-
-	for _, conn in ipairs(connections) do
-		pcall(function()
-			conn:Disconnect()
-		end)
-	end
-	table.clear(connections)
-	table.clear(bodyElements)
-	table.clear(toggleSyncCallbacks)
-
-	if screenGui then
-		pcall(function()
-			screenGui:Destroy()
-		end)
-	end
-
-	local scriptRef = script
-	if scriptRef and scriptRef:IsA("LuaSourceContainer") then
-		pcall(function()
-			scriptRef:Destroy()
-		end)
-	end
-end
-
-trackConnection(unloadBtn.MouseButton1Click:Connect(unloadTitanX))
 
 trackConnection(minimizeBtn.MouseButton1Click:Connect(function()
 	if not isUnloaded and isUnlocked then
@@ -936,24 +695,8 @@ local function unlockTitanX()
 
 	fovRing.Visible = config.FovCircleEnabled
 	panel.Visible = true
-	applySavedSettingsIfAny()
-	applyMinimizedState(config.Minimized)
-	if not savedSettingsPreset or type(savedSettingsPreset.PanelX) ~= "number" or type(savedSettingsPreset.PanelY) ~= "number" then
-		centerPanelOnScreen()
-	end
-
-	if settingsRemote and settingsRemote:IsA("RemoteFunction") then
-		task.spawn(function()
-			local ok, remoteData = pcall(function()
-				return settingsRemote:InvokeServer("Load")
-			end)
-			if ok and type(remoteData) == "table" and not isUnloaded then
-				savedSettingsPreset = remoteData :: SavedConfigSnapshot
-				applySavedSettingsIfAny()
-				applyMinimizedState(config.Minimized)
-			end
-		end)
-	end
+	applyMinimizedState(false)
+	centerPanelOnScreen()
 
 	if player.Character then
 		attachSpeedLock(player.Character)
@@ -1018,6 +761,15 @@ trackConnection(player.CharacterAdded:Connect(function(character)
 		stepCharacterNoclip()
 	end
 end))
+
+local function clearTracerLines()
+	for plr, line in pairs(tracerLines) do
+		if line then
+			line:Destroy()
+		end
+		tracerLines[plr] = nil
+	end
+end
 
 local function getOrCreateTracerLine(targetPlayer: Player): Frame
 	local existing = tracerLines[targetPlayer]
@@ -1105,9 +857,7 @@ for _, plr in ipairs(Players:GetPlayers()) do
 	end
 end
 
-createToggle("Tracers", 48, function()
-	return config.TracersEnabled
-end, function(enabled)
+createToggle("Tracers", 48, config.TracersEnabled, function(enabled)
 	config.TracersEnabled = enabled
 	if not enabled then
 		for _, line in pairs(tracerLines) do
@@ -1116,28 +866,20 @@ end, function(enabled)
 	end
 end)
 
-createToggle("FOV Circle", 90, function()
-	return config.FovCircleEnabled
-end, function(enabled)
+createToggle("FOV Circle", 90, config.FovCircleEnabled, function(enabled)
 	config.FovCircleEnabled = enabled
 	fovRing.Visible = enabled
 end)
 
-createToggle("Camera Smooth", 132, function()
-	return config.SmoothFollowEnabled
-end, function(enabled)
+createToggle("Camera Smooth", 132, config.SmoothFollowEnabled, function(enabled)
 	config.SmoothFollowEnabled = enabled
 end)
 
-createToggle("Velocity Lead", 174, function()
-	return config.VelocityLeadEnabled
-end, function(enabled)
+createToggle("Velocity Lead", 174, config.VelocityLeadEnabled, function(enabled)
 	config.VelocityLeadEnabled = enabled
 end)
 
-createToggle("Noclip", 216, function()
-	return config.NoclipEnabled
-end, function(enabled)
+createToggle("Noclip", 216, config.NoclipEnabled, function(enabled)
 	config.NoclipEnabled = enabled
 	if enabled then
 		rebuildNoclipCache(player.Character)
@@ -1147,9 +889,7 @@ end, function(enabled)
 	end
 end)
 
-createToggle("Alt Delete", 258, function()
-	return config.AltDeleteEnabled
-end, function(enabled)
+createToggle("Alt Delete", 258, config.AltDeleteEnabled, function(enabled)
 	config.AltDeleteEnabled = enabled
 	if not enabled then
 		restoreHiddenParts()
@@ -1164,11 +904,7 @@ trackConnection(UserInputService.InputBegan:Connect(function(input, gameProcesse
 		if not panel.Visible then
 			panel.Visible = true
 			applyMinimizedState(false)
-			if type(config.PanelX) == "number" and type(config.PanelY) == "number" then
-				panel.Position = UDim2.fromOffset(config.PanelX, config.PanelY)
-			else
-				centerPanelOnScreen()
-			end
+			centerPanelOnScreen()
 		else
 			panel.Visible = false
 		end
@@ -1235,16 +971,48 @@ trackConnection(RunService.RenderStepped:Connect(function(dt: number)
 
 	local viewportSize = camera.ViewportSize
 	local screenCenter = Vector2.new(viewportSize.X * 0.5, viewportSize.Y * 0.5)
+	fovRing.Position = UDim2.fromOffset(screenCenter.X, screenCenter.Y)
 	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
-	fovRing.Visible = config.FovCircleEnabled
 
 	if config.SmoothFollowEnabled then
 		local targetHead = getNearestHeadInRadius(screenCenter, config.RadiusPixels)
 		if targetHead then
-			local predictedPos = getPredictedPosition(targetHead, camera.CFrame.Position)
-			local desiredCFrame = CFrame.lookAt(camera.CFrame.Position, predictedPos)
-			local alpha = math.clamp(dt * config.SmoothSpeed, 0, 1)
-			camera.CFrame = camera.CFrame:Lerp(desiredCFrame, alpha)
+			local alpha = 1 - math.exp(-config.SmoothSpeed * dt)
+			local currentPos = camera.CFrame.Position
+			local aimPoint = getPredictedPosition(targetHead, currentPos)
+			local goalCFrame = CFrame.lookAt(currentPos, aimPoint)
+			camera.CFrame = camera.CFrame:Lerp(goalCFrame, alpha)
 		end
 	end
 end))
+
+local function unloadTitanX()
+	if isUnloaded then
+		return
+	end
+	isUnloaded = true
+	config.TracersEnabled = false
+	config.SmoothFollowEnabled = false
+	config.FovCircleEnabled = false
+	config.NoclipEnabled = false
+	config.AltDeleteEnabled = false
+	config.WalkSpeed = DEFAULT_WALKSPEED
+
+	restoreHiddenParts()
+	restoreCharacterCollisions()
+	clearSpeedLockConnections()
+	applyWalkSpeed(DEFAULT_WALKSPEED)
+
+	for _, conn in ipairs(connections) do
+		conn:Disconnect()
+	end
+	table.clear(connections)
+
+	clearTracerLines()
+
+	if screenGui then
+		screenGui:Destroy()
+	end
+end
+
+trackConnection(unloadBtn.MouseButton1Click:Connect(unloadTitanX))
