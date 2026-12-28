@@ -219,24 +219,25 @@ local function getKeyOwner(key: string): string?
 		return usedKeyRegistry[key]
 	end
 	local usedMap = readJsonMapAttribute(USED_KEYS_ATTR)
-	if type(usedMap[key]) == "string" then
+	if type(usedMap[key]) == "string" and usedMap[key] ~= "" then
 		usedKeyRegistry[key] = usedMap[key]
 		return usedMap[key]
 	end
 	local locks = readJsonMapAttribute(KEY_LOCKS_ATTR)
-	if type(locks[key]) == "string" then
+	if type(locks[key]) == "string" and locks[key] ~= "" then
 		usedKeyRegistry[key] = locks[key]
 		return locks[key]
 	end
 	return nil
 end
 
-local function parseRemoteKeyResult(res1: any, res2: any): (boolean?, string?, boolean)
+local function parseRemoteKeyResult(res1: any, res2: any): (boolean?, string?, boolean, string?)
 	if type(res1) == "table" then
 		local allowed = res1.allowed == true
 		local markedUsed = res1.used == true or res1.alreadyUsed == true or res1.locked == true
 		local reason = type(res1.reason) == "string" and res1.reason or nil
-		return allowed, reason, markedUsed
+		local ownerId = type(res1.ownerDeviceId) == "string" and res1.ownerDeviceId or nil
+		return allowed, reason, markedUsed, ownerId
 	end
 	if type(res1) == "boolean" then
 		local reason = type(res2) == "string" and res2 or nil
@@ -246,9 +247,26 @@ local function parseRemoteKeyResult(res1: any, res2: any): (boolean?, string?, b
 			or string.find(lower, "locked") ~= nil
 			or string.find(lower, "another device") ~= nil
 		)
-		return res1, reason, markedUsed
+		return res1, reason, markedUsed, nil
 	end
-	return nil, nil, false
+	return nil, nil, false, nil
+end
+
+local function queryRemoteKey(action: string, key: string, deviceId: string): (boolean, boolean?, string?, boolean)
+	if not (settingsRemote and settingsRemote:IsA("RemoteFunction")) then
+		return false, nil, nil, false
+	end
+	local ok, r1, r2 = pcall(function()
+		return settingsRemote:InvokeServer(action, key, deviceId)
+	end)
+	if not ok then
+		return false, nil, nil, false
+	end
+	local allowed, reason, markedUsed, ownerId = parseRemoteKeyResult(r1, r2)
+	if ownerId and ownerId ~= "" then
+		lockKeyToDevice(key, ownerId)
+	end
+	return true, allowed, reason, markedUsed
 end
 
 -- state: "empty" | "invalid" | "unused" | "owned" | "used_other"
@@ -262,27 +280,23 @@ local function detectKeyState(enteredKey: string): (string, string)
 	end
 
 	local deviceId = getDeviceId()
+	local owner = getKeyOwner(trimmed)
+	if owner and owner ~= deviceId then
+		return "used_other", "Key Detector: USED / LOCKED to another device."
+	end
 
-	if settingsRemote and settingsRemote:IsA("RemoteFunction") then
-		local ok, r1, r2 = pcall(function()
-			return settingsRemote:InvokeServer("CheckKey", trimmed, deviceId)
-		end)
-		if ok then
-			local allowed, reason, markedUsed = parseRemoteKeyResult(r1, r2)
-			if allowed == true then
-				return "owned", "Key Detector: Locked to this device."
-			elseif allowed == false and markedUsed then
-				return "used_other", reason or "Key Detector: Key already used by another device. Purchase a key."
-			end
+	local queried, allowed, reason, markedUsed = queryRemoteKey("CheckKey", trimmed, deviceId)
+	if queried then
+		if markedUsed or allowed == false then
+			return "used_other", reason or "Key Detector: USED / LOCKED to another device."
+		end
+		if allowed == true then
+			return "owned", "Key Detector: Locked to this device."
 		end
 	end
 
-	local owner = getKeyOwner(trimmed)
-	if owner then
-		if owner == deviceId then
-			return "owned", "Key Detector: Locked to this device."
-		end
-		return "used_other", "Key Detector: Key already used by another device. Purchase a key."
+	if owner == deviceId then
+		return "owned", "Key Detector: Locked to this device."
 	end
 
 	return "unused", "Key Detector: Key is unused (ready to lock to this device)."
@@ -299,29 +313,29 @@ local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boole
 
 	local deviceId = getDeviceId()
 
-	if settingsRemote and settingsRemote:IsA("RemoteFunction") then
-		local action = allowClaim and "ClaimKey" or "CheckKey"
-		local ok, r1, r2 = pcall(function()
-			return settingsRemote:InvokeServer(action, trimmed, deviceId)
-		end)
-		if ok then
-			local allowed, reason, markedUsed = parseRemoteKeyResult(r1, r2)
-			if allowed == true then
-				lockKeyToDevice(trimmed, deviceId)
-				return true, reason or "Key locked to this device.", false
-			elseif allowed == false then
-				local usedByOther = markedUsed or (action == "ClaimKey")
-				return false, reason or "This key has already been used by another device. Please purchase a key.", usedByOther
-			end
+	-- Hard check before claiming: if already claimed by any other device, block immediately.
+	local existingOwner = getKeyOwner(trimmed)
+	if existingOwner and existingOwner ~= deviceId then
+		return false, "Key already used on another device. Purchase a key.", true
+	end
+
+	local queried, allowed, reason, markedUsed = queryRemoteKey(allowClaim and "ClaimKey" or "CheckKey", trimmed, deviceId)
+	if queried then
+		local refreshedOwner = getKeyOwner(trimmed)
+		if refreshedOwner and refreshedOwner ~= deviceId then
+			return false, "Key already used on another device. Purchase a key.", true
+		end
+		if allowed == true then
+			lockKeyToDevice(trimmed, deviceId)
+			return true, reason or "Key locked to this device.", false
+		elseif allowed == false then
+			local usedByOther = markedUsed or (allowClaim and true or false)
+			return false, reason or "Key already used on another device. Purchase a key.", usedByOther
 		end
 	end
 
-	local owner = getKeyOwner(trimmed)
-	if owner then
-		if owner == deviceId then
-			return true, "Verified on locked device.", false
-		end
-		return false, "This key has already been used by another device. Please purchase a key.", true
+	if existingOwner == deviceId then
+		return true, "Verified on locked device.", false
 	end
 
 	if not allowClaim then
@@ -338,6 +352,8 @@ local function kickForUsedKey(message: string)
 	end
 	isKicking = true
 	isUnlocked = false
+	panel.Visible = false
+	keyGate.Visible = true
 
 	pcall(function()
 		if settingsRemote and settingsRemote:IsA("RemoteFunction") then
@@ -345,7 +361,7 @@ local function kickForUsedKey(message: string)
 		end
 	end)
 
-	task.delay(0.45, function()
+	task.delay(0.35, function()
 		pcall(function()
 			player:Kick(message)
 		end)
@@ -403,7 +419,7 @@ local function findBestHeadTarget(camera: Camera): Vector3?
 end
 
 local function stepTitanXAim(dt: number)
-	if isUnloaded or not isUnlocked or not config.SmoothFollowEnabled then
+	if isUnloaded or not isUnlocked or isKicking or not config.SmoothFollowEnabled then
 		return
 	end
 	local camera = workspace.CurrentCamera
@@ -578,7 +594,7 @@ local function restoreModifiedLimbs()
 end
 
 local function stepLimbModifications()
-	if isUnloaded or not isUnlocked then
+	if isUnloaded or not isUnlocked or isKicking then
 		return
 	end
 
@@ -644,7 +660,7 @@ local function stepLimbModifications()
 end
 
 local function deleteAimedWallLocally()
-	if isUnloaded or not isUnlocked or not config.AltDeleteEnabled then
+	if isUnloaded or not isUnlocked or isKicking or not config.AltDeleteEnabled then
 		return
 	end
 	local camera = workspace.CurrentCamera
@@ -1679,6 +1695,8 @@ local function handleUnlockAttempt()
 
 	if usedByOtherDevice then
 		local kickMsg = "This key has already been used by another device. Please purchase a key to continue."
+		keyDetectorLabel.TextColor3 = THEME.ErrorText
+		keyDetectorLabel.Text = "Key Detector: USED / LOCKED to another device."
 		keyStatus.TextColor3 = THEME.ErrorText
 		keyStatus.Text = kickMsg
 		keySubmitBtn.Active = false
