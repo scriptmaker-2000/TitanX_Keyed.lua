@@ -2,6 +2,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RbxAnalyticsService = game:GetService("RbxAnalyticsService")
 
@@ -35,6 +36,12 @@ local SERVER_LOCK = {
 	AllowFirstClaim = true,
 	SingleDeviceOnly = true,
 	PurchasePromptText = "This key is locked to the first device that claimed it.\nPurchase a key to access TITANX.",
+}
+
+local CONSOLE_SERVER_CONFIG = {
+	MaxPages = 5,
+	PreferLowPing = true,
+	FallbackAnyOpenServer = true,
 }
 
 local LOCK_GLOBAL_ATTR = "TitanXUsedKeysGlobal"
@@ -168,6 +175,7 @@ local isUnloaded = false
 local isUnlocked = false
 local isUpdatingSpeed = false
 local isPurchaseBlocked = false
+local isJoiningConsoleServer = false
 local activeSlider: (() -> ())? = nil
 local lastLimbApplyClock = 0
 local detectToken = 0
@@ -466,6 +474,77 @@ local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boole
 
 	lockKeyToDevice(trimmed, deviceId)
 	return true, "Unlocked and locked to this device.", false
+end
+
+local function fetchPublicServers(placeId: number, cursor: string?): (boolean, { any }?, string?)
+	local url = string.format(
+		"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100%s",
+		placeId,
+		cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+	)
+
+	local requestFn: any = (syn and syn.request) or (http and http.request) or http_request or request
+	local ok, response = pcall(function()
+		if type(requestFn) == "function" then
+			return requestFn({
+				Url = url,
+				Method = "GET",
+				Headers = { ["Accept"] = "application/json" },
+			})
+		end
+		return HttpService:RequestAsync({
+			Url = url,
+			Method = "GET",
+			Headers = { ["Accept"] = "application/json" },
+		})
+	end)
+
+	if not ok or type(response) ~= "table" then
+		return false, nil, nil
+	end
+	local statusCode = tonumber(response.StatusCode) or 0
+	if statusCode < 200 or statusCode >= 300 or type(response.Body) ~= "string" then
+		return false, nil, nil
+	end
+
+	local decodeOk, decoded = pcall(function()
+		return HttpService:JSONDecode(response.Body)
+	end)
+	if not decodeOk or type(decoded) ~= "table" or type(decoded.data) ~= "table" then
+		return false, nil, nil
+	end
+
+	local nextCursor = type(decoded.nextPageCursor) == "string" and decoded.nextPageCursor or nil
+	return true, decoded.data, nextCursor
+end
+
+local function pickConsoleServerCandidate(servers: { any }): (string?, boolean)
+	local currentJobId = game.JobId
+	local consoleCandidate: string? = nil
+	local fallbackCandidate: string? = nil
+
+	for _, srv in ipairs(servers) do
+		if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and srv.id ~= currentJobId then
+			local playing = tonumber(srv.playing) or 0
+			local maxPlayers = tonumber(srv.maxPlayers) or 0
+			if maxPlayers == 0 or playing < maxPlayers then
+				if not fallbackCandidate then
+					fallbackCandidate = srv.id
+				end
+				-- Check optional fields if present; Roblox API does not guarantee console-only flags
+				local ping = tonumber(srv.ping) or 9999
+				if playing > 0 and playing <= 12 and (not CONSOLE_SERVER_CONFIG.PreferLowPing or ping <= 250) then
+					consoleCandidate = srv.id
+					break
+				end
+			end
+		end
+	end
+
+	if consoleCandidate then
+		return consoleCandidate, true
+	end
+	return fallbackCandidate, false
 end
 
 local function isPlayerAlive(character: Model?): (boolean, Humanoid?, BasePart?)
@@ -1699,7 +1778,7 @@ createToggle(limbsSection, "Limb CanCollide", 244, function() return config.Limb
 	lastLimbApplyClock = 0
 end, nil)
 
--- Config section (TitanX Settings + Save + Reset + Unload)
+-- Config section (TitanX Settings + Console Server + Save + Reset + Unload)
 local function setFovRadius(radius: number)
 	config.RadiusPixels = math.clamp(radius, MIN_FOV_RADIUS, MAX_FOV_RADIUS)
 	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
@@ -1721,10 +1800,31 @@ end, function()
 	return config.ProjectileSpeed
 end, setProjectileSpeed, settingsSyncCallbacks)
 
+local consoleServerBtn = Instance.new("TextButton")
+consoleServerBtn.Name = "JoinConsoleServerButton"
+consoleServerBtn.Size = UDim2.new(1, 0, 0, 38)
+consoleServerBtn.Position = UDim2.fromOffset(0, 92)
+consoleServerBtn.BackgroundColor3 = THEME.ToggleOn
+consoleServerBtn.TextColor3 = THEME.AccentGold
+consoleServerBtn.Font = Enum.Font.GothamBold
+consoleServerBtn.TextSize = 12
+consoleServerBtn.Text = "Join Console Server"
+consoleServerBtn.Parent = configSection
+
+local consoleCorner = Instance.new("UICorner")
+consoleCorner.CornerRadius = UDim.new(0, 6)
+consoleCorner.Parent = consoleServerBtn
+
+local consoleStroke = Instance.new("UIStroke")
+consoleStroke.Color = THEME.PanelStroke
+consoleStroke.Thickness = 1
+consoleStroke.Transparency = 0.45
+consoleStroke.Parent = consoleServerBtn
+
 local saveSettingsBtn = Instance.new("TextButton")
 saveSettingsBtn.Name = "SaveSettingsButton"
 saveSettingsBtn.Size = UDim2.new(0.5, -4, 0, 38)
-saveSettingsBtn.Position = UDim2.fromOffset(0, 92)
+saveSettingsBtn.Position = UDim2.fromOffset(0, 138)
 saveSettingsBtn.BackgroundColor3 = THEME.SaveBg
 saveSettingsBtn.TextColor3 = THEME.TextPrimary
 saveSettingsBtn.Font = Enum.Font.GothamBold
@@ -1739,7 +1839,7 @@ saveCorner.Parent = saveSettingsBtn
 local resetDefaultsBtn = Instance.new("TextButton")
 resetDefaultsBtn.Name = "ResetDefaultsButton"
 resetDefaultsBtn.Size = UDim2.new(0.5, -4, 0, 38)
-resetDefaultsBtn.Position = UDim2.new(0.5, 4, 0, 92)
+resetDefaultsBtn.Position = UDim2.new(0.5, 4, 0, 138)
 resetDefaultsBtn.BackgroundColor3 = THEME.StepBtnBg
 resetDefaultsBtn.TextColor3 = THEME.AccentGold
 resetDefaultsBtn.Font = Enum.Font.GothamBold
@@ -1754,7 +1854,7 @@ resetCorner.Parent = resetDefaultsBtn
 local reLockBtn = Instance.new("TextButton")
 reLockBtn.Name = "ReLockKeyGateButton"
 reLockBtn.Size = UDim2.new(0.5, -4, 0, 38)
-reLockBtn.Position = UDim2.fromOffset(0, 138)
+reLockBtn.Position = UDim2.fromOffset(0, 184)
 reLockBtn.BackgroundColor3 = THEME.ControlBg
 reLockBtn.TextColor3 = THEME.AccentGold
 reLockBtn.Font = Enum.Font.GothamBold
@@ -1769,7 +1869,7 @@ reLockCorner.Parent = reLockBtn
 local unloadBtn = Instance.new("TextButton")
 unloadBtn.Name = "UnloadButton"
 unloadBtn.Size = UDim2.new(0.5, -4, 0, 38)
-unloadBtn.Position = UDim2.new(0.5, 4, 0, 138)
+unloadBtn.Position = UDim2.new(0.5, 4, 0, 184)
 unloadBtn.BackgroundColor3 = THEME.UnloadBg
 unloadBtn.TextColor3 = THEME.TextPrimary
 unloadBtn.Font = Enum.Font.GothamBold
@@ -1780,6 +1880,72 @@ unloadBtn.Parent = configSection
 local unloadCorner = Instance.new("UICorner")
 unloadCorner.CornerRadius = UDim.new(0, 6)
 unloadCorner.Parent = unloadBtn
+
+local function joinConsoleServer()
+	if isUnloaded or not isUnlocked or isJoiningConsoleServer then
+		return
+	end
+	isJoiningConsoleServer = true
+	consoleServerBtn.Text = "Searching Console Servers..."
+
+	task.spawn(function()
+		local cursor: string? = nil
+		local chosenJobId: string? = nil
+		local matchedConsole = false
+		local anyFetchOk = false
+
+		for _ = 1, CONSOLE_SERVER_CONFIG.MaxPages do
+			if isUnloaded then
+				break
+			end
+			local ok, servers, nextCursor = fetchPublicServers(game.PlaceId, cursor)
+			if ok and servers then
+				anyFetchOk = true
+				local candidate, isConsole = pickConsoleServerCandidate(servers)
+				if candidate then
+					chosenJobId = candidate
+					matchedConsole = isConsole
+					if isConsole then
+						break
+					end
+				end
+				if not nextCursor then
+					break
+				end
+				cursor = nextCursor
+			else
+				break
+			end
+		end
+
+		if isUnloaded then
+			return
+		end
+
+		if chosenJobId and (matchedConsole or CONSOLE_SERVER_CONFIG.FallbackAnyOpenServer) then
+			consoleServerBtn.Text = matchedConsole and "Teleporting (Console)..." or "Teleporting (Open)..."
+			local tpOk = pcall(function()
+				TeleportService:TeleportToPlaceInstance(game.PlaceId, chosenJobId, player)
+			end)
+			if not tpOk then
+				consoleServerBtn.Text = "Teleport Failed"
+			end
+		elseif not anyFetchOk then
+			consoleServerBtn.Text = "HTTP Blocked / No Servers"
+		else
+			consoleServerBtn.Text = "No Matching Server Found"
+		end
+
+		task.delay(2.0, function()
+			if not isUnloaded and consoleServerBtn.Parent then
+				consoleServerBtn.Text = "Join Console Server"
+			end
+			isJoiningConsoleServer = false
+		end)
+	end)
+end
+
+trackConnection(consoleServerBtn.MouseButton1Click:Connect(joinConsoleServer))
 
 local saveFeedbackToken = 0
 
