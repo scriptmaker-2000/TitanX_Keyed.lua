@@ -35,6 +35,14 @@ local MIN_SMOOTH = 5
 local MAX_SMOOTH = 200
 local SMOOTH_STEP = 5
 
+local MIN_FOV_RADIUS = 50
+local MAX_FOV_RADIUS = 400
+local FOV_RADIUS_STEP = 10
+
+local MIN_PROJ_SPEED = 50
+local MAX_PROJ_SPEED = 1200
+local PROJ_SPEED_STEP = 50
+
 local MIN_LIMB_SIZE = 1
 local MAX_LIMB_SIZE = 20.5
 local MIN_LIMB_TRANSPARENCY = 0.5
@@ -105,6 +113,9 @@ type SavedConfigSnapshot = {
 	Minimized: boolean,
 	RadiusPixels: number,
 	SmoothSpeed: number,
+	EnforceServerLock: boolean,
+	FailClosedWithoutServer: boolean,
+	SingleDeviceOnly: boolean,
 	PanelX: number?,
 	PanelY: number?,
 }
@@ -134,6 +145,7 @@ local config = {
 local savedSettingsPreset: SavedConfigSnapshot? = nil
 local toggleSyncCallbacks: { () -> () } = {}
 local limbSyncCallbacks: { () -> () } = {}
+local settingsSyncCallbacks: { () -> () } = {}
 local usedKeyRegistry: { [string]: string } = {}
 
 local isUnloaded = false
@@ -1137,7 +1149,8 @@ local function createToggle(
 	labelText: string,
 	yPos: number,
 	getState: () -> boolean,
-	onToggle: (boolean) -> ()
+	onToggle: (boolean) -> (),
+	syncBucket: { () -> () }?
 )
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, 0, 0, 36)
@@ -1165,6 +1178,9 @@ local function createToggle(
 
 	refreshVisual()
 	table.insert(toggleSyncCallbacks, refreshVisual)
+	if syncBucket then
+		table.insert(syncBucket, refreshVisual)
+	end
 
 	trackConnection(btn.MouseButton1Click:Connect(function()
 		if isUnloaded or not isUnlocked then
@@ -1176,6 +1192,90 @@ local function createToggle(
 	end))
 end
 
+local function createStepper(
+	parent: GuiObject,
+	name: string,
+	yPos: number,
+	step: number,
+	formatText: (number) -> string,
+	getVal: () -> number,
+	setVal: (number) -> (),
+	syncBucket: { () -> () }?
+)
+	local row = Instance.new("Frame")
+	row.Name = name
+	row.Size = UDim2.new(1, 0, 0, 38)
+	row.Position = UDim2.fromOffset(0, yPos)
+	row.BackgroundColor3 = THEME.ControlBg
+	row.BorderSizePixel = 0
+	row.Parent = parent
+
+	local rowCorner = Instance.new("UICorner")
+	rowCorner.CornerRadius = UDim.new(0, 6)
+	rowCorner.Parent = row
+
+	local minusBtn = Instance.new("TextButton")
+	minusBtn.Name = "Down"
+	minusBtn.Size = UDim2.fromOffset(36, 28)
+	minusBtn.Position = UDim2.fromOffset(5, 5)
+	minusBtn.BackgroundColor3 = THEME.StepBtnBg
+	minusBtn.TextColor3 = THEME.AccentGold
+	minusBtn.Font = Enum.Font.GothamBold
+	minusBtn.TextSize = 15
+	minusBtn.Text = "-"
+	minusBtn.Parent = row
+
+	local minusCorner = Instance.new("UICorner")
+	minusCorner.CornerRadius = UDim.new(0, 5)
+	minusCorner.Parent = minusBtn
+
+	local label = Instance.new("TextLabel")
+	label.Name = "Value"
+	label.Size = UDim2.new(1, -90, 1, 0)
+	label.Position = UDim2.fromOffset(45, 0)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = THEME.TextPrimary
+	label.Font = Enum.Font.GothamSemibold
+	label.TextSize = 11
+	label.Text = formatText(getVal())
+	label.Parent = row
+
+	local plusBtn = Instance.new("TextButton")
+	plusBtn.Name = "Up"
+	plusBtn.Size = UDim2.fromOffset(36, 28)
+	plusBtn.Position = UDim2.new(1, -41, 0, 5)
+	plusBtn.BackgroundColor3 = THEME.StepBtnBg
+	plusBtn.TextColor3 = THEME.AccentGold
+	plusBtn.Font = Enum.Font.GothamBold
+	plusBtn.TextSize = 15
+	plusBtn.Text = "+"
+	plusBtn.Parent = row
+
+	local plusCorner = Instance.new("UICorner")
+	plusCorner.CornerRadius = UDim.new(0, 5)
+	plusCorner.Parent = plusBtn
+
+	local function refresh()
+		label.Text = formatText(getVal())
+	end
+	if syncBucket then
+		table.insert(syncBucket, refresh)
+	end
+
+	trackConnection(minusBtn.MouseButton1Click:Connect(function()
+		if not isUnloaded and isUnlocked then
+			setVal(getVal() - step)
+			refresh()
+		end
+	end))
+	trackConnection(plusBtn.MouseButton1Click:Connect(function()
+		if not isUnloaded and isUnlocked then
+			setVal(getVal() + step)
+			refresh()
+		end
+	end))
+end
+
 local function syncAllTogglesUI()
 	for _, syncFn in ipairs(toggleSyncCallbacks) do
 		syncFn()
@@ -1183,14 +1283,17 @@ local function syncAllTogglesUI()
 	for _, syncFn in ipairs(limbSyncCallbacks) do
 		syncFn()
 	end
+	for _, syncFn in ipairs(settingsSyncCallbacks) do
+		syncFn()
+	end
 end
 
 -- Visuals section
-createToggle(visualsSection, "Tracers", 0, function() return config.TracersEnabled end, function(v) config.TracersEnabled = v end)
-createToggle(visualsSection, "FOV Circle", 44, function() return config.FovCircleEnabled end, function(v) config.FovCircleEnabled = v end)
-createToggle(visualsSection, "TitanX Aim", 88, function() return config.SmoothFollowEnabled end, function(v) config.SmoothFollowEnabled = v end)
-createToggle(visualsSection, "Velocity Lead", 132, function() return config.VelocityLeadEnabled end, function(v) config.VelocityLeadEnabled = v end)
-createToggle(visualsSection, "Alt Delete", 176, function() return config.AltDeleteEnabled end, function(v) config.AltDeleteEnabled = v end)
+createToggle(visualsSection, "Tracers", 0, function() return config.TracersEnabled end, function(v) config.TracersEnabled = v end, nil)
+createToggle(visualsSection, "FOV Circle", 44, function() return config.FovCircleEnabled end, function(v) config.FovCircleEnabled = v end, nil)
+createToggle(visualsSection, "TitanX Aim", 88, function() return config.SmoothFollowEnabled end, function(v) config.SmoothFollowEnabled = v end, nil)
+createToggle(visualsSection, "Velocity Lead", 132, function() return config.VelocityLeadEnabled end, function(v) config.VelocityLeadEnabled = v end, nil)
+createToggle(visualsSection, "Alt Delete", 176, function() return config.AltDeleteEnabled end, function(v) config.AltDeleteEnabled = v end, nil)
 
 -- Movement section
 createToggle(movementSection, "Noclip", 0, function() return config.NoclipEnabled end, function(v)
@@ -1200,7 +1303,7 @@ createToggle(movementSection, "Noclip", 0, function() return config.NoclipEnable
 	else
 		restoreCharacterCollisions()
 	end
-end)
+end, nil)
 
 local speedRow = Instance.new("Frame")
 speedRow.Name = "WalkSpeedControl"
@@ -1227,7 +1330,7 @@ speedMinusBtn.Parent = speedRow
 
 local speedMinusCorner = Instance.new("UICorner")
 speedMinusCorner.CornerRadius = UDim.new(0, 5)
-speedMinusBtn.Parent = speedRow
+speedMinusCorner.Parent = speedMinusBtn
 
 local speedLabel = Instance.new("TextLabel")
 speedLabel.Name = "SpeedValue"
@@ -1348,7 +1451,7 @@ end))
 createToggle(limbsSection, "Limb Mod", 0, function() return config.LimbModEnabled end, function(v)
 	config.LimbModEnabled = v
 	lastLimbApplyClock = 0
-end)
+end, nil)
 
 local limbTargetBtn = Instance.new("TextButton")
 limbTargetBtn.Name = "LimbTargetButton"
@@ -1511,22 +1614,61 @@ end)
 createToggle(limbsSection, "Limb CanTouch", 200, function() return config.LimbCanTouch end, function(v)
 	config.LimbCanTouch = v
 	lastLimbApplyClock = 0
-end)
+end, nil)
 
 createToggle(limbsSection, "Limb CanCollide", 244, function() return config.LimbCanCollide end, function(v)
 	config.LimbCanCollide = v
 	lastLimbApplyClock = 0
-end)
+end, nil)
 
--- Config section (Save Settings + Unload)
+-- Config section (TitanX Settings + Save + Reset + Unload)
+local function setFovRadius(radius: number)
+	config.RadiusPixels = math.clamp(radius, MIN_FOV_RADIUS, MAX_FOV_RADIUS)
+	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
+end
+
+local function setProjectileSpeed(speed: number)
+	config.ProjectileSpeed = math.clamp(speed, MIN_PROJ_SPEED, MAX_PROJ_SPEED)
+end
+
+createStepper(configSection, "FovRadiusSetting", 0, FOV_RADIUS_STEP, function(v)
+	return string.format("FOV Radius: %d px", v)
+end, function()
+	return config.RadiusPixels
+end, setFovRadius, settingsSyncCallbacks)
+
+createStepper(configSection, "ProjSpeedSetting", 44, PROJ_SPEED_STEP, function(v)
+	return string.format("Proj Speed: %d", v)
+end, function()
+	return config.ProjectileSpeed
+end, setProjectileSpeed, settingsSyncCallbacks)
+
+createToggle(configSection, "Enforce ServerLock", 88, function()
+	return SERVER_LOCK.EnforceServerLock
+end, function(v)
+	SERVER_LOCK.EnforceServerLock = v
+end, settingsSyncCallbacks)
+
+createToggle(configSection, "Fail-Closed Gate", 132, function()
+	return SERVER_LOCK.FailClosedWithoutServer
+end, function(v)
+	SERVER_LOCK.FailClosedWithoutServer = v
+end, settingsSyncCallbacks)
+
+createToggle(configSection, "Single-Device Lock", 176, function()
+	return SERVER_LOCK.SingleDeviceOnly
+end, function(v)
+	SERVER_LOCK.SingleDeviceOnly = v
+end, settingsSyncCallbacks)
+
 local saveSettingsBtn = Instance.new("TextButton")
 saveSettingsBtn.Name = "SaveSettingsButton"
-saveSettingsBtn.Size = UDim2.new(1, 0, 0, 38)
-saveSettingsBtn.Position = UDim2.fromOffset(0, 0)
+saveSettingsBtn.Size = UDim2.new(0.5, -4, 0, 38)
+saveSettingsBtn.Position = UDim2.fromOffset(0, 224)
 saveSettingsBtn.BackgroundColor3 = THEME.SaveBg
 saveSettingsBtn.TextColor3 = THEME.TextPrimary
 saveSettingsBtn.Font = Enum.Font.GothamBold
-saveSettingsBtn.TextSize = 13
+saveSettingsBtn.TextSize = 12
 saveSettingsBtn.Text = "Save Settings"
 saveSettingsBtn.Parent = configSection
 
@@ -1534,14 +1676,44 @@ local saveCorner = Instance.new("UICorner")
 saveCorner.CornerRadius = UDim.new(0, 6)
 saveCorner.Parent = saveSettingsBtn
 
+local resetDefaultsBtn = Instance.new("TextButton")
+resetDefaultsBtn.Name = "ResetDefaultsButton"
+resetDefaultsBtn.Size = UDim2.new(0.5, -4, 0, 38)
+resetDefaultsBtn.Position = UDim2.new(0.5, 4, 0, 224)
+resetDefaultsBtn.BackgroundColor3 = THEME.StepBtnBg
+resetDefaultsBtn.TextColor3 = THEME.AccentGold
+resetDefaultsBtn.Font = Enum.Font.GothamBold
+resetDefaultsBtn.TextSize = 12
+resetDefaultsBtn.Text = "Reset Defaults"
+resetDefaultsBtn.Parent = configSection
+
+local resetCorner = Instance.new("UICorner")
+resetCorner.CornerRadius = UDim.new(0, 6)
+resetCorner.Parent = resetDefaultsBtn
+
+local reLockBtn = Instance.new("TextButton")
+reLockBtn.Name = "ReLockKeyGateButton"
+reLockBtn.Size = UDim2.new(0.5, -4, 0, 38)
+reLockBtn.Position = UDim2.fromOffset(0, 270)
+reLockBtn.BackgroundColor3 = THEME.ControlBg
+reLockBtn.TextColor3 = THEME.AccentGold
+reLockBtn.Font = Enum.Font.GothamBold
+reLockBtn.TextSize = 12
+reLockBtn.Text = "Reset Key Gate"
+reLockBtn.Parent = configSection
+
+local reLockCorner = Instance.new("UICorner")
+reLockCorner.CornerRadius = UDim.new(0, 6)
+reLockCorner.Parent = reLockBtn
+
 local unloadBtn = Instance.new("TextButton")
 unloadBtn.Name = "UnloadButton"
-unloadBtn.Size = UDim2.new(1, 0, 0, 38)
-unloadBtn.Position = UDim2.fromOffset(0, 48)
+unloadBtn.Size = UDim2.new(0.5, -4, 0, 38)
+unloadBtn.Position = UDim2.new(0.5, 4, 0, 270)
 unloadBtn.BackgroundColor3 = THEME.UnloadBg
 unloadBtn.TextColor3 = THEME.TextPrimary
 unloadBtn.Font = Enum.Font.GothamBold
-unloadBtn.TextSize = 13
+unloadBtn.TextSize = 12
 unloadBtn.Text = "Unload"
 unloadBtn.Parent = configSection
 
@@ -1570,6 +1742,9 @@ local function buildConfigSnapshot(): SavedConfigSnapshot
 		Minimized = config.Minimized,
 		RadiusPixels = config.RadiusPixels,
 		SmoothSpeed = config.SmoothSpeed,
+		EnforceServerLock = SERVER_LOCK.EnforceServerLock,
+		FailClosedWithoutServer = SERVER_LOCK.FailClosedWithoutServer,
+		SingleDeviceOnly = SERVER_LOCK.SingleDeviceOnly,
 		PanelX = panel.Position.X.Offset,
 		PanelY = panel.Position.Y.Offset,
 	}
@@ -1629,6 +1804,37 @@ local function saveCurrentSettings()
 			saveSettingsBtn.Text = "Save Settings"
 		end
 	end)
+end
+
+local function resetDefaults()
+	if isUnloaded or not isUnlocked then
+		return
+	end
+	config.TracersEnabled = true
+	config.FovCircleEnabled = true
+	config.SmoothFollowEnabled = false
+	config.VelocityLeadEnabled = true
+	config.NoclipEnabled = false
+	config.AltDeleteEnabled = true
+	config.LimbModEnabled = false
+	config.LimbTarget = "Head"
+	config.LimbSize = 4.0
+	config.LimbTransparency = 0.75
+	config.LimbCanTouch = false
+	config.LimbCanCollide = false
+	config.ProjectileSpeed = 400
+	config.WalkSpeed = DEFAULT_WALKSPEED
+	config.RadiusPixels = 140
+	config.SmoothSpeed = 15
+
+	SERVER_LOCK.EnforceServerLock = true
+	SERVER_LOCK.FailClosedWithoutServer = true
+	SERVER_LOCK.SingleDeviceOnly = true
+
+	restoreCharacterCollisions()
+	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
+	setWalkSpeed(config.WalkSpeed)
+	syncAllTogglesUI()
 end
 
 local function unloadGui()
@@ -1702,16 +1908,25 @@ local function applySavedSettingsIfAny()
 	config.LimbCanTouch = savedSettingsPreset.LimbCanTouch == true
 	config.LimbCanCollide = savedSettingsPreset.LimbCanCollide == true
 	if type(savedSettingsPreset.ProjectileSpeed) == "number" then
-		config.ProjectileSpeed = savedSettingsPreset.ProjectileSpeed
+		setProjectileSpeed(savedSettingsPreset.ProjectileSpeed)
 	end
 	if type(savedSettingsPreset.RadiusPixels) == "number" then
-		config.RadiusPixels = savedSettingsPreset.RadiusPixels
+		setFovRadius(savedSettingsPreset.RadiusPixels)
 	end
 	if type(savedSettingsPreset.WalkSpeed) == "number" then
 		config.WalkSpeed = math.clamp(savedSettingsPreset.WalkSpeed, MIN_WALKSPEED, MAX_WALKSPEED)
 	end
 	if type(savedSettingsPreset.SmoothSpeed) == "number" then
 		config.SmoothSpeed = math.clamp(savedSettingsPreset.SmoothSpeed, MIN_SMOOTH, MAX_SMOOTH)
+	end
+	if type(savedSettingsPreset.EnforceServerLock) == "boolean" then
+		SERVER_LOCK.EnforceServerLock = savedSettingsPreset.EnforceServerLock
+	end
+	if type(savedSettingsPreset.FailClosedWithoutServer) == "boolean" then
+		SERVER_LOCK.FailClosedWithoutServer = savedSettingsPreset.FailClosedWithoutServer
+	end
+	if type(savedSettingsPreset.SingleDeviceOnly) == "boolean" then
+		SERVER_LOCK.SingleDeviceOnly = savedSettingsPreset.SingleDeviceOnly
 	end
 	config.Minimized = savedSettingsPreset.Minimized == true
 
@@ -1721,9 +1936,7 @@ local function applySavedSettingsIfAny()
 		panel.Position = UDim2.fromOffset(config.PanelX, config.PanelY)
 	end
 
-	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
 	setWalkSpeed(config.WalkSpeed)
-	setSmoothSpeed(config.SmoothSpeed)
 	applyMinimizedState(config.Minimized)
 	syncAllTogglesUI()
 end
@@ -1825,6 +2038,21 @@ trackConnection(minimizeBtn.MouseButton1Click:Connect(function()
 end))
 
 trackConnection(saveSettingsBtn.MouseButton1Click:Connect(saveCurrentSettings))
+trackConnection(resetDefaultsBtn.MouseButton1Click:Connect(resetDefaults))
+trackConnection(reLockBtn.MouseButton1Click:Connect(function()
+	if isUnloaded then
+		return
+	end
+	isUnlocked = false
+	isPurchaseBlocked = false
+	panel.Visible = false
+	purchaseScreen.Visible = false
+	keyGate.Visible = true
+	keyInput.Text = ""
+	keyStatus.TextColor3 = THEME.TextMuted
+	keyStatus.Text = "Key gate reset. Enter your key to verify."
+	refreshKeyDetectorUI()
+end))
 trackConnection(unloadBtn.MouseButton1Click:Connect(unloadGui))
 
 trackConnection(UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
