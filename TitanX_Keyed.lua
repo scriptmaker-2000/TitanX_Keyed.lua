@@ -29,11 +29,11 @@ local SERVER_LOCK = {
 	ValidKeys = VALID_KEYS,
 	RequiredKey = "TitanX2025x2026",
 	RemoteName = "TitanXSettings",
-	OnlineEnabled = true,
+	OnlineEnabled = false, -- Set to true once OnlineEndpoint is configured
 	OnlineEndpoint = "", -- e.g. "https://your-serverlock-api.example.com/keys"
 	OnlineAuthHeader = "", -- optional Bearer/API key header value
-	EnforceServerLock = true,
-	FailClosedWithoutServer = true,
+	EnforceServerLock = false,
+	FailClosedWithoutServer = false,
 	AllowFirstClaim = true,
 	SingleDeviceOnly = true,
 	PurchasePromptText = "This key is locked to the first device that claimed it.\nPurchase a key to access TITANX.",
@@ -373,7 +373,7 @@ local function queryRemoteKey(action: string, key: string, deviceId: string): (b
 
 	local remote = ReplicatedStorage:FindFirstChild(SERVER_LOCK.RemoteName) or settingsRemote
 	if not (remote and remote:IsA("RemoteFunction")) then
-		return false, nil, "Online ServerLock & remote missing (" .. SERVER_LOCK.RemoteName .. ").", true
+		return false, nil, "ServerLock remote not configured; using local lock.", true
 	end
 	local ok, r1, r2 = pcall(function()
 		return remote:InvokeServer(action, key, deviceId)
@@ -423,13 +423,13 @@ local function detectKeyState(enteredKey: string): (string, string)
 	end
 
 	if SERVER_LOCK.EnforceServerLock and SERVER_LOCK.FailClosedWithoutServer then
-		return "no_server", "Key Detector: Online ServerLock required (cannot verify)."
+		return "no_server", "Key Detector: ServerLock required (cannot verify)."
 	end
 
 	if owner == deviceId then
 		return "owned", "Key Detector: USED by this device (locked)."
 	end
-	return "unused", "Key Detector: UNUSED (local fallback)."
+	return "unused", "Key Detector: UNUSED (ready to lock to device)."
 end
 
 local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boolean, string, boolean)
@@ -466,7 +466,7 @@ local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boole
 	end
 
 	if SERVER_LOCK.EnforceServerLock and SERVER_LOCK.FailClosedWithoutServer then
-		return false, "Online ServerLock offline. Cannot verify or claim key.", false
+		return false, "ServerLock offline. Cannot verify or claim key.", false
 	end
 
 	if existingOwner == deviceId then
@@ -918,7 +918,7 @@ keyStatus.TextColor3 = THEME.TextMuted
 keyStatus.TextWrapped = true
 keyStatus.Font = Enum.Font.Gotham
 keyStatus.TextSize = 11
-keyStatus.Text = "Online ServerLock active. First device claims the key."
+keyStatus.Text = "Single-device lock active. First device claims the key."
 keyStatus.ZIndex = 21
 keyStatus.Parent = keyGate
 
@@ -1917,8 +1917,8 @@ local function resetDefaults()
 	config.RadiusPixels = 140
 	config.SmoothSpeed = 15
 
-	SERVER_LOCK.EnforceServerLock = true
-	SERVER_LOCK.FailClosedWithoutServer = true
+	SERVER_LOCK.EnforceServerLock = false
+	SERVER_LOCK.FailClosedWithoutServer = false
 	SERVER_LOCK.SingleDeviceOnly = true
 
 	restoreCharacterCollisions()
