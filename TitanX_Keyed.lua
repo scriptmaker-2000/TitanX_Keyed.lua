@@ -8,14 +8,23 @@ local RbxAnalyticsService = game:GetService("RbxAnalyticsService")
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
-local REQUIRED_KEY = "TitanX2025x2026"
-local REQUIRE_SERVER_LOCK = true
+local SERVER_LOCK = {
+	RequiredKey = "TitanX2025x2026",
+	RemoteName = "TitanXSettings",
+	EnforceServerLock = true,
+	FailClosedWithoutServer = true,
+	AllowFirstClaim = true,
+	SingleDeviceOnly = true,
+	PurchasePromptText = "Key TitanX2025x2026 is locked to the first device that claimed it.\nPurchase a key to access TITANX.",
+}
+
+local REQUIRED_KEY = SERVER_LOCK.RequiredKey
 local LOCK_GLOBAL_ATTR = "TitanXUsedKeysGlobal"
 local SESSION_CLAIMED_KEYS: { [string]: string } = {}
 local KEY_LOCKS_ATTR = "TitanXKeyLocksGlobal"
 local USED_KEYS_ATTR = "TitanXUsedKeysMap"
 local SETTINGS_ATTR = "TitanXSavedConfig_" .. tostring(player.UserId)
-local settingsRemote = ReplicatedStorage:FindFirstChild("TitanXSettings")
+local settingsRemote = ReplicatedStorage:FindFirstChild(SERVER_LOCK.RemoteName)
 
 local DEFAULT_WALKSPEED = 16
 local MIN_WALKSPEED = 1
@@ -260,15 +269,15 @@ local function parseRemoteKeyResult(res1: any, res2: any): (boolean?, string?, b
 end
 
 local function queryRemoteKey(action: string, key: string, deviceId: string): (boolean, boolean?, string?, boolean)
-	local remote = ReplicatedStorage:FindFirstChild("TitanXSettings") or settingsRemote
+	local remote = ReplicatedStorage:FindFirstChild(SERVER_LOCK.RemoteName) or settingsRemote
 	if not (remote and remote:IsA("RemoteFunction")) then
-		return false, nil, "Missing server lock remote (ReplicatedStorage.TitanXSettings).", true
+		return false, nil, "ServerLock remote missing (" .. SERVER_LOCK.RemoteName .. ").", true
 	end
 	local ok, r1, r2 = pcall(function()
 		return remote:InvokeServer(action, key, deviceId)
 	end)
 	if not ok then
-		return false, nil, "Server key check failed.", true
+		return false, nil, "ServerLock check failed.", true
 	end
 	local allowed, reason, markedUsed, ownerId = parseRemoteKeyResult(r1, r2)
 	if ownerId and ownerId ~= "" then
@@ -289,33 +298,36 @@ local function detectKeyState(enteredKey: string): (string, string)
 
 	local deviceId = getDeviceId()
 	local owner = getKeyOwner(trimmed)
-	if owner and owner ~= deviceId then
-		return "used_other", "Key Detector: USED / LOCKED to another device."
+	if SERVER_LOCK.SingleDeviceOnly and owner and owner ~= deviceId then
+		return "used_other", "Key Detector: USED (locked to another device)."
 	end
 
 	local queried, allowed, reason, markedUsed = queryRemoteKey("CheckKey", trimmed, deviceId)
 	if queried then
 		local refreshedOwner = getKeyOwner(trimmed)
-		if refreshedOwner and refreshedOwner ~= deviceId then
-			return "used_other", "Key Detector: USED / LOCKED to another device."
+		if SERVER_LOCK.SingleDeviceOnly and refreshedOwner and refreshedOwner ~= deviceId then
+			return "used_other", "Key Detector: USED (locked to another device)."
 		end
-		if markedUsed or allowed == false then
-			return "used_other", reason or "Key Detector: USED / LOCKED to another device."
+		if markedUsed then
+			if allowed == true and refreshedOwner == deviceId then
+				return "owned", "Key Detector: USED by this device (locked)."
+			end
+			return "used_other", reason or "Key Detector: USED (locked to another device)."
 		end
 		if allowed == true then
-			return "owned", "Key Detector: Locked to this device."
+			return "owned", "Key Detector: USED by this device (locked)."
 		end
-		return "used_other", "Key Detector: USED / LOCKED (unverified state)."
+		return "unused", "Key Detector: UNUSED (available for first device lock)."
 	end
 
-	if REQUIRE_SERVER_LOCK then
-		return "no_server", "Key Detector: Server lock required (TitanXSettings missing)."
+	if SERVER_LOCK.EnforceServerLock and SERVER_LOCK.FailClosedWithoutServer then
+		return "no_server", "Key Detector: ServerLock required (cannot verify)."
 	end
 
 	if owner == deviceId then
-		return "owned", "Key Detector: Locked to this device."
+		return "owned", "Key Detector: USED by this device (locked)."
 	end
-	return "unused", "Key Detector: Unused (local mode)."
+	return "unused", "Key Detector: UNUSED (local fallback)."
 end
 
 local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boolean, string, boolean)
@@ -330,28 +342,29 @@ local function verifyOrClaimKey(enteredKey: string, allowClaim: boolean): (boole
 	local deviceId = getDeviceId()
 
 	local existingOwner = getKeyOwner(trimmed)
-	if existingOwner and existingOwner ~= deviceId then
-		return false, "This key belongs to another device. Purchase a key.", true
+	if SERVER_LOCK.SingleDeviceOnly and existingOwner and existingOwner ~= deviceId then
+		return false, SERVER_LOCK.PurchasePromptText, true
 	end
 
-	local queried, allowed, reason, markedUsed = queryRemoteKey(allowClaim and "ClaimKey" or "CheckKey", trimmed, deviceId)
+	local action = (allowClaim and SERVER_LOCK.AllowFirstClaim) and "ClaimKey" or "CheckKey"
+	local queried, allowed, reason, markedUsed = queryRemoteKey(action, trimmed, deviceId)
 	if queried then
 		local refreshedOwner = getKeyOwner(trimmed)
-		if refreshedOwner and refreshedOwner ~= deviceId then
-			return false, "This key belongs to another device. Purchase a key.", true
+		if SERVER_LOCK.SingleDeviceOnly and refreshedOwner and refreshedOwner ~= deviceId then
+			return false, SERVER_LOCK.PurchasePromptText, true
 		end
 		if allowed == true then
 			lockKeyToDevice(trimmed, deviceId)
 			return true, reason or "Key locked to this device.", false
 		elseif allowed == false then
 			local usedByOther = markedUsed or (allowClaim and true or false)
-			return false, reason or "This key belongs to another device. Purchase a key.", usedByOther
+			return false, reason or SERVER_LOCK.PurchasePromptText, usedByOther
 		end
-		return false, "Key rejected by server lock.", true
+		return false, SERVER_LOCK.PurchasePromptText, true
 	end
 
-	if REQUIRE_SERVER_LOCK then
-		return false, "Server lock required. Cannot verify key without TitanXSettings.", false
+	if SERVER_LOCK.EnforceServerLock and SERVER_LOCK.FailClosedWithoutServer then
+		return false, "ServerLock offline. Cannot verify or claim key.", false
 	end
 
 	if existingOwner == deviceId then
@@ -803,7 +816,7 @@ keyStatus.TextColor3 = THEME.TextMuted
 keyStatus.TextWrapped = true
 keyStatus.Font = Enum.Font.Gotham
 keyStatus.TextSize = 11
-keyStatus.Text = "Single-device lock active. Enter your key to verify."
+keyStatus.Text = "ServerLock active. First device claims the key."
 keyStatus.ZIndex = 21
 keyStatus.Parent = keyGate
 
@@ -843,7 +856,7 @@ local purchaseBody = Instance.new("TextLabel")
 purchaseBody.Size = UDim2.new(1, -28, 0, 76)
 purchaseBody.Position = UDim2.fromOffset(14, 54)
 purchaseBody.BackgroundTransparency = 1
-purchaseBody.Text = "Key " .. REQUIRED_KEY .. " is already locked to another device and cannot be shared.\nPurchase a key to access TITANX."
+purchaseBody.Text = SERVER_LOCK.PurchasePromptText
 purchaseBody.TextColor3 = THEME.TextPrimary
 purchaseBody.TextWrapped = true
 purchaseBody.Font = Enum.Font.GothamSemibold
@@ -1214,7 +1227,7 @@ speedMinusBtn.Parent = speedRow
 
 local speedMinusCorner = Instance.new("UICorner")
 speedMinusCorner.CornerRadius = UDim.new(0, 5)
-speedMinusCorner.Parent = speedMinusBtn
+speedMinusBtn.Parent = speedRow
 
 local speedLabel = Instance.new("TextLabel")
 speedLabel.Name = "SpeedValue"
@@ -1589,7 +1602,7 @@ local function persistSnapshot(snapshot: SavedConfigSnapshot): boolean
 	end
 
 	local persistedRemote = false
-	local remote = ReplicatedStorage:FindFirstChild("TitanXSettings") or settingsRemote
+	local remote = ReplicatedStorage:FindFirstChild(SERVER_LOCK.RemoteName) or settingsRemote
 	if remote and remote:IsA("RemoteFunction") then
 		local ok, result = pcall(function()
 			return remote:InvokeServer("Save", snapshot)
@@ -1720,8 +1733,7 @@ local function showPurchaseKeyScreen(reasonText: string?)
 	isPurchaseBlocked = true
 	panel.Visible = false
 	keyGate.Visible = false
-	purchaseBody.Text = reasonText
-		or ("Key " .. REQUIRED_KEY .. " is already locked to another device and cannot be shared.\nPurchase a key to access TITANX.")
+	purchaseBody.Text = reasonText or SERVER_LOCK.PurchasePromptText
 	purchaseScreen.Visible = true
 end
 
@@ -1744,8 +1756,8 @@ local function refreshKeyDetectorUI()
 			keyDetectorLabel.TextColor3 = THEME.TextMuted
 		end
 
-		if state == "used_other" then
-			showPurchaseKeyScreen("Key Detector detected that " .. REQUIRED_KEY .. " is already used by another device.\nPurchase a key to continue.")
+		if state == "used_other" and SERVER_LOCK.SingleDeviceOnly then
+			showPurchaseKeyScreen(SERVER_LOCK.PurchasePromptText)
 		end
 	end)
 end
@@ -1768,7 +1780,7 @@ local function handleUnlockAttempt()
 	refreshKeyDetectorUI()
 
 	if usedByOtherDevice then
-		showPurchaseKeyScreen("This key is already locked to another device.\nPurchase a key to access TITANX.")
+		showPurchaseKeyScreen(SERVER_LOCK.PurchasePromptText)
 		return
 	end
 
@@ -1792,7 +1804,7 @@ trackConnection(purchaseBackBtn.MouseButton1Click:Connect(function()
 	keyGate.Visible = true
 	keyInput.Text = ""
 	keyDetectorLabel.TextColor3 = THEME.ErrorText
-	keyDetectorLabel.Text = "Key Detector: Previous key blocked (USED)."
+	keyDetectorLabel.Text = "Key Detector: Previous key USED (locked)."
 	keyStatus.TextColor3 = THEME.ErrorText
 	keyStatus.Text = "Purchase a key to unlock TITANX."
 end))
