@@ -19,7 +19,7 @@ local SMOOTH_STEP = 5
 local MAX_RAY_DISTANCE = 500
 local TRACER_COLOR = Color3.fromRGB(60, 220, 110)
 
-local EXPANDED_SIZE = UDim2.fromOffset(264, 480)
+local EXPANDED_SIZE = UDim2.fromOffset(264, 524)
 local MINIMIZED_SIZE = UDim2.fromOffset(264, 46)
 local KEY_BOX_SIZE = UDim2.fromOffset(276, 174)
 local INITIAL_POS = UDim2.fromOffset(20, 80)
@@ -31,6 +31,7 @@ local THEME = {
 	ControlBg = Color3.fromRGB(26, 30, 38),
 	ToggleOff = Color3.fromRGB(33, 37, 47),
 	ToggleOn = Color3.fromRGB(28, 118, 178),
+	SaveBg = Color3.fromRGB(32, 128, 86),
 	StepBtnBg = Color3.fromRGB(44, 50, 64),
 	AccentCyan = Color3.fromRGB(0, 205, 255),
 	TextPrimary = Color3.fromRGB(244, 247, 252),
@@ -43,6 +44,20 @@ type HiddenPartState = {
 	CanCollide: boolean,
 	Transparency: number,
 	LocalTransparencyModifier: number,
+}
+
+type SavedConfigSnapshot = {
+	TracersEnabled: boolean,
+	FovCircleEnabled: boolean,
+	SmoothFollowEnabled: boolean,
+	VelocityLeadEnabled: boolean,
+	NoclipEnabled: boolean,
+	AltDeleteEnabled: boolean,
+	ProjectileSpeed: number,
+	WalkSpeed: number,
+	Minimized: boolean,
+	RadiusPixels: number,
+	SmoothSpeed: number,
 }
 
 local config = {
@@ -58,6 +73,9 @@ local config = {
 	RadiusPixels = 140,
 	SmoothSpeed = 10,
 }
+
+local savedSettingsPreset: SavedConfigSnapshot? = nil
+local toggleSyncCallbacks: { () -> () } = {}
 
 local isUnloaded = false
 local isUnlocked = false
@@ -401,16 +419,17 @@ local minimizeCorner = Instance.new("UICorner")
 minimizeCorner.CornerRadius = UDim.new(0, 5)
 minimizeCorner.Parent = minimizeBtn
 
-local function createToggle(labelText: string, yPos: number, initial: boolean, onToggle: (boolean) -> ())
-	local state = initial
+local function createToggle(
+	labelText: string,
+	yPos: number,
+	getState: () -> boolean,
+	onToggle: (boolean) -> ()
+)
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, -20, 0, 34)
 	btn.Position = UDim2.fromOffset(10, yPos)
-	btn.BackgroundColor3 = state and THEME.ToggleOn or THEME.ToggleOff
-	btn.TextColor3 = THEME.TextPrimary
 	btn.Font = Enum.Font.GothamSemibold
 	btn.TextSize = 13
-	btn.Text = string.format("%s  •  %s", labelText, state and "ON" or "OFF")
 	btn.Parent = panel
 	registerBodyElement(btn)
 
@@ -419,22 +438,34 @@ local function createToggle(labelText: string, yPos: number, initial: boolean, o
 	btnCorner.Parent = btn
 
 	local btnStroke = Instance.new("UIStroke")
-	btnStroke.Color = state and THEME.AccentCyan or THEME.PanelStroke
 	btnStroke.Thickness = 1
-	btnStroke.Transparency = state and 0.45 or 0.7
 	btnStroke.Parent = btn
+
+	local function refreshVisual()
+		local enabled = getState()
+		btn.Text = string.format("%s  •  %s", labelText, enabled and "ON" or "OFF")
+		btn.BackgroundColor3 = enabled and THEME.ToggleOn or THEME.ToggleOff
+		btnStroke.Color = enabled and THEME.AccentCyan or THEME.PanelStroke
+		btnStroke.Transparency = enabled and 0.45 or 0.7
+	end
+
+	refreshVisual()
+	table.insert(toggleSyncCallbacks, refreshVisual)
 
 	trackConnection(btn.MouseButton1Click:Connect(function()
 		if isUnloaded or not isUnlocked then
 			return
 		end
-		state = not state
-		btn.Text = string.format("%s  •  %s", labelText, state and "ON" or "OFF")
-		btn.BackgroundColor3 = state and THEME.ToggleOn or THEME.ToggleOff
-		btnStroke.Color = state and THEME.AccentCyan or THEME.PanelStroke
-		btnStroke.Transparency = state and 0.45 or 0.7
-		onToggle(state)
+		local nextState = not getState()
+		onToggle(nextState)
+		refreshVisual()
 	end))
+end
+
+local function syncAllTogglesUI()
+	for _, syncFn in ipairs(toggleSyncCallbacks) do
+		syncFn()
+	end
 end
 
 local speedRow = Instance.new("Frame")
@@ -580,10 +611,99 @@ trackConnection(plusBtn.MouseButton1Click:Connect(function()
 	end
 end))
 
+local saveSettingsBtn = Instance.new("TextButton")
+saveSettingsBtn.Name = "SaveSettingsButton"
+saveSettingsBtn.Size = UDim2.new(1, -20, 0, 34)
+saveSettingsBtn.Position = UDim2.fromOffset(10, 394)
+saveSettingsBtn.BackgroundColor3 = THEME.SaveBg
+saveSettingsBtn.TextColor3 = THEME.TextPrimary
+saveSettingsBtn.Font = Enum.Font.GothamBold
+saveSettingsBtn.TextSize = 13
+saveSettingsBtn.Text = "Save Settings"
+saveSettingsBtn.Parent = panel
+registerBodyElement(saveSettingsBtn)
+
+local saveCorner = Instance.new("UICorner")
+saveCorner.CornerRadius = UDim.new(0, 7)
+saveCorner.Parent = saveSettingsBtn
+
+local saveFeedbackToken = 0
+
+local function saveCurrentSettings()
+	if isUnloaded or not isUnlocked then
+		return
+	end
+	savedSettingsPreset = {
+		TracersEnabled = config.TracersEnabled,
+		FovCircleEnabled = config.FovCircleEnabled,
+		SmoothFollowEnabled = config.SmoothFollowEnabled,
+		VelocityLeadEnabled = config.VelocityLeadEnabled,
+		NoclipEnabled = config.NoclipEnabled,
+		AltDeleteEnabled = config.AltDeleteEnabled,
+		ProjectileSpeed = config.ProjectileSpeed,
+		WalkSpeed = config.WalkSpeed,
+		Minimized = config.Minimized,
+		RadiusPixels = config.RadiusPixels,
+		SmoothSpeed = config.SmoothSpeed,
+	}
+
+	saveFeedbackToken += 1
+	local currentToken = saveFeedbackToken
+	saveSettingsBtn.Text = "Saved!"
+
+	task.delay(1.2, function()
+		if currentToken == saveFeedbackToken and not isUnloaded and saveSettingsBtn.Parent then
+			saveSettingsBtn.Text = "Save Settings"
+		end
+	end)
+end
+
+local function applySavedSettingsIfAny()
+	if not savedSettingsPreset then
+		return
+	end
+
+	config.TracersEnabled = savedSettingsPreset.TracersEnabled
+	config.FovCircleEnabled = savedSettingsPreset.FovCircleEnabled
+	config.SmoothFollowEnabled = savedSettingsPreset.SmoothFollowEnabled
+	config.VelocityLeadEnabled = savedSettingsPreset.VelocityLeadEnabled
+	config.NoclipEnabled = savedSettingsPreset.NoclipEnabled
+	config.AltDeleteEnabled = savedSettingsPreset.AltDeleteEnabled
+	config.ProjectileSpeed = savedSettingsPreset.ProjectileSpeed
+	config.RadiusPixels = savedSettingsPreset.RadiusPixels
+	config.Minimized = savedSettingsPreset.Minimized
+
+	setWalkSpeed(savedSettingsPreset.WalkSpeed)
+	setSmoothSpeed(savedSettingsPreset.SmoothSpeed)
+	syncAllTogglesUI()
+
+	fovRing.Visible = config.FovCircleEnabled
+	fovRing.Size = UDim2.fromOffset(config.RadiusPixels * 2, config.RadiusPixels * 2)
+
+	if not config.TracersEnabled then
+		for _, line in pairs(tracerLines) do
+			line.Visible = false
+		end
+	end
+
+	if config.NoclipEnabled then
+		rebuildNoclipCache(player.Character)
+		stepCharacterNoclip()
+	else
+		restoreCharacterCollisions()
+	end
+
+	if not config.AltDeleteEnabled then
+		restoreHiddenParts()
+	end
+end
+
+trackConnection(saveSettingsBtn.MouseButton1Click:Connect(saveCurrentSettings))
+
 local unloadBtn = Instance.new("TextButton")
 unloadBtn.Name = "UnloadButton"
 unloadBtn.Size = UDim2.new(1, -20, 0, 34)
-unloadBtn.Position = UDim2.fromOffset(10, 396)
+unloadBtn.Position = UDim2.fromOffset(10, 436)
 unloadBtn.BackgroundColor3 = THEME.UnloadBg
 unloadBtn.TextColor3 = THEME.TextPrimary
 unloadBtn.Font = Enum.Font.GothamBold
@@ -697,6 +817,7 @@ local function unlockTitanX()
 	panel.Visible = true
 	applyMinimizedState(false)
 	centerPanelOnScreen()
+	applySavedSettingsIfAny()
 
 	if player.Character then
 		attachSpeedLock(player.Character)
@@ -857,7 +978,9 @@ for _, plr in ipairs(Players:GetPlayers()) do
 	end
 end
 
-createToggle("Tracers", 48, config.TracersEnabled, function(enabled)
+createToggle("Tracers", 48, function()
+	return config.TracersEnabled
+end, function(enabled)
 	config.TracersEnabled = enabled
 	if not enabled then
 		for _, line in pairs(tracerLines) do
@@ -866,20 +989,28 @@ createToggle("Tracers", 48, config.TracersEnabled, function(enabled)
 	end
 end)
 
-createToggle("FOV Circle", 90, config.FovCircleEnabled, function(enabled)
+createToggle("FOV Circle", 90, function()
+	return config.FovCircleEnabled
+end, function(enabled)
 	config.FovCircleEnabled = enabled
 	fovRing.Visible = enabled
 end)
 
-createToggle("Camera Smooth", 132, config.SmoothFollowEnabled, function(enabled)
+createToggle("Camera Smooth", 132, function()
+	return config.SmoothFollowEnabled
+end, function(enabled)
 	config.SmoothFollowEnabled = enabled
 end)
 
-createToggle("Velocity Lead", 174, config.VelocityLeadEnabled, function(enabled)
+createToggle("Velocity Lead", 174, function()
+	return config.VelocityLeadEnabled
+end, function(enabled)
 	config.VelocityLeadEnabled = enabled
 end)
 
-createToggle("Noclip", 216, config.NoclipEnabled, function(enabled)
+createToggle("Noclip", 216, function()
+	return config.NoclipEnabled
+end, function(enabled)
 	config.NoclipEnabled = enabled
 	if enabled then
 		rebuildNoclipCache(player.Character)
@@ -889,7 +1020,9 @@ createToggle("Noclip", 216, config.NoclipEnabled, function(enabled)
 	end
 end)
 
-createToggle("Alt Delete", 258, config.AltDeleteEnabled, function(enabled)
+createToggle("Alt Delete", 258, function()
+	return config.AltDeleteEnabled
+end, function(enabled)
 	config.AltDeleteEnabled = enabled
 	if not enabled then
 		restoreHiddenParts()
